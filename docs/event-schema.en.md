@@ -10,39 +10,52 @@ reduced into the 3 lamps, [`config.en.md`](config.en.md) for the `toast`
 config key referenced below, and the repo root
 [`README.en.md`](../README.en.md) for the wider project overview.
 
+> **v2 Phase 1 (implemented on the `v2-phase1` branch, see
+> [`serve.en.md`](serve.en.md)):** this contract now has a third consumer —
+> `beacon-serve` (read-only HTTP, exposing one producer host's sessions
+> directory to the widget's multi-`sources` consumer). The contract itself
+> is unchanged, just two additive fields, `source`/`host` (see "The
+> per-session sid file" below), and the hook's default sid-file write
+> location moved from the cross-filesystem Windows mount to the producer
+> host's own local directory — see "Where the sid file is written
+> (`BEACON_TRANSPORT`)" below.
+
 ## Architecture: two halves, one contract
 
 Beacon is independent pieces that share **one contract**: a JSON file per
 session. Nothing calls anything else directly.
 
 ```
-Claude Code (WSL)                          Windows
-┌─────────────────────┐                    ┌──────────────────────────┐
-│ hook/beacon-hook.sh  │  writes JSON file  │ windows/beacon-widget/   │
-│ (UserPromptSubmit /  │ ─────────────────► │ beacon-widget.exe        │
-│  Notification / Stop)│  one file per sid  │ (WPF, polls every 1-2s,  │
-└─────────────────────┘                    │  reduces to 3 lamps)     │
-                                            └──────────────────────────┘
-Claude Code (native Windows)               Windows (same box)
-┌─────────────────────┐                    ┌──────────────────────────┐
-│ hook/beacon-hook.ps1 │  writes JSON file  │ windows/beacon-widget/   │
-│ (same 5 events)      │ ─────────────────► │ beacon-widget.exe        │
-│                      │  one file per sid  │ (same file, same         │
-└─────────────────────┘                    │  directory)              │
-        │                                   └──────────────────────────┘
+Claude Code (WSL)                              Windows
+┌─────────────────────────┐                    ┌──────────────────────────┐
+│ adapters/claude/hook.sh  │  writes JSON file  │ windows/beacon-widget/   │
+│ (UserPromptSubmit /      │ ─────────────────► │ beacon-widget.exe        │
+│  Notification / Stop /   │  one file per sid  │ (WPF, polls every 1-2s,  │
+│  SubagentStart/Stop /    │                    │  reduces to 3 lamps)     │
+│  PreToolUse/PostToolUse) │                    │                          │
+└─────────────────────────┘                    └──────────────────────────┘
+Claude Code (native Windows)                   Windows (same box)
+┌─────────────────────────┐                    ┌──────────────────────────┐
+│ adapters/claude/hook.ps1 │  writes JSON file  │ windows/beacon-widget/   │
+│ (same 7 events)          │ ─────────────────► │ beacon-widget.exe        │
+│                          │  one file per sid  │ (same file, same         │
+└─────────────────────────┘                    │  directory)              │
+        │                                       └──────────────────────────┘
         └─ also fires a Windows toast (gated by config "toast")
 ```
 
-- **`hook/beacon-hook.sh`** — the WSL hook. Bound to Claude Code's
-  `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStart`, and
-  `SubagentStop` hooks. On every event it read-merge-writes that session's
+- **`adapters/claude/hook.sh`** — the WSL hook. Bound to Claude Code's
+  `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStart`,
+  `SubagentStop`, `PreToolUse`, and `PostToolUse` hooks (the last two are the
+  v2 wrap-up Pass B keep-alive -- see the `touch` row in "Hook events
+  consumed" below). On every event it read-merge-writes that session's
   status file, then optionally fires a Windows toast via `powershell.exe`
   interop.
-- **`hook/beacon-hook.ps1`** — the native-Windows hook. Same five events,
-  same read-merge-write logic, same toast gating — just running directly in
-  PowerShell with no WSL/interop step, since Claude Code and the toast APIs
-  are already on the same box. See "Hook variant parity" below for exactly
-  how it mirrors `beacon-hook.sh`.
+- **`adapters/claude/hook.ps1`** — the native-Windows hook. Same seven
+  events, same read-merge-write logic, same toast gating — just running
+  directly in PowerShell with no WSL/interop step, since Claude Code and the
+  toast APIs are already on the same box. See "Hook variant parity" below for
+  exactly how it mirrors `hook.sh`.
 - **`windows/beacon-widget/`** — a compiled C# WPF app (`beacon-widget.exe`).
   Polls the session-status directory on a timer and reduces every session
   file to 3 lamps (red/amber/green) + a one-line context label — never a
@@ -55,8 +68,8 @@ topologies" for which hook variant and `settings.json` to bind for each case.
 
 ## Hook events consumed
 
-The hook (`hook/beacon-hook.sh` for WSL, `hook/beacon-hook.ps1` for
-native-Windows — see "Hook variant parity" below) is bound to five Claude
+The hook (`adapters/claude/hook.sh` for WSL, `adapters/claude/hook.ps1` for
+native-Windows — see "Hook variant parity" below) is bound to seven Claude
 Code hook events:
 
 | Event | Fields the hook reads | Used for |
@@ -66,6 +79,8 @@ Code hook events:
 | `Stop` | `hook_event_name`, `session_id`, `cwd`, `agent_type`, `last_assistant_message` | Ends a turn: `main_turn = ended`; `state = working` if a subagent is still active, else `waiting`. `msg` set from a ~110-char snippet of `last_assistant_message` |
 | `SubagentStart` | `hook_event_name`, `session_id`, `agent_id` | Adds `agent_id` to the active-subagent set for that main session; `state = working` |
 | `SubagentStop` | `hook_event_name`, `session_id`, `agent_id`, `exit_reason` | Removes `agent_id` from the active-subagent set; `state = bg_done` if that drains the set to 0 while the main turn has ended, else `working` |
+| `PreToolUse` | `hook_event_name`, `session_id` | **Keep-alive (v2 wrap-up Pass B)**: the shared engine's `touch` op — re-stamps `ts` only, leaving `state` and every other field untouched. Silently skipped if this sid has no record file yet (shouldn't normally happen -- `turn_start` should already have written one) |
+| `PostToolUse` | `hook_event_name`, `session_id` | Same `touch` op as `PreToolUse` — both are bound so `ts` refreshes both right before and right after each tool call |
 
 `session_id` is always the **main** session's id, even on `SubagentStart`/
 `SubagentStop` — that's how the hook keys its internal per-session
@@ -73,7 +88,7 @@ bookkeeping (see [`lamp-semantics.en.md`](lamp-semantics.en.md)'s state
 machine). `agent_type`/`cwd` on a `SubagentStart`/`SubagentStop` payload
 describe the *subagent*, not the parent session, so the hook deliberately
 does not use them to overwrite the sid file's `who`/`cwd` fields for those
-two events (see `identity=False` in `beacon-hook.sh`'s `write_sid()`).
+two events (see `identity=False` in `hook.sh`'s `write_sid()`).
 
 Any other `hook_event_name` is silently ignored (never-raise contract: the
 hook always exits 0 regardless).
@@ -90,9 +105,9 @@ widget uses — see [`config.en.md`](config.en.md)):
 | `all`          | Toast on both `Notification` and `Stop` |
 | `off`          | Never toast |
 
-`UserPromptSubmit`, `SubagentStart`, and `SubagentStop` never toast, at any
-level — a background-completion toast is a plausible future addition, not
-implemented here.
+`UserPromptSubmit`, `SubagentStart`, `SubagentStop`, `PreToolUse`, and
+`PostToolUse` never toast, at any level — a background-completion toast is a
+plausible future addition, not implemented here.
 
 An env var `BEACON_TOAST` (`red`/`all`/`off`) overrides the config file, for
 quick manual testing (see [`install.en.md`](install.en.md) "Manual testing").
@@ -105,7 +120,20 @@ back out.
 
 ## The per-session sid file (the contract)
 
-One JSON file per session, named after the Claude Code `session_id`:
+One JSON file per session, named after the Claude Code `session_id`.
+
+### Where the sid file is written (`BEACON_TRANSPORT`)
+
+**v2 Phase 1 default (implemented, `v2-phase1` branch)**:
+`adapters/claude/hook.sh` (WSL) writes to a **local** directory on that same
+host — `$BEACON_LOCAL_SESSIONS_DIR`, defaulting to `$HOME/.beacon/sessions`
+— instead of crossing the filesystem boundary to the Windows mount, so
+[`beacon-serve`](serve.en.md) (running on that same host) can read it
+directly.
+
+Setting `BEACON_TRANSPORT=windows-mount` restores the exact v1 behavior
+below — a still-supported fallback path that doesn't depend on
+`beacon-serve`/the widget's HTTP `sources`:
 
 ```
 Windows path: C:\Users\<user>\.beacon\sessions\<sid>.json
@@ -117,12 +145,22 @@ The Windows username is resolved dynamically at hook runtime (via
 `powershell.exe -Command '$env:USERPROFILE'`, then `wslpath -u`) — nothing is
 hardcoded, and the result is cached per-run in
 `${TMPDIR:-/tmp}/claude-beacon/winprofile.cache` to avoid spawning a Windows
-process on every hook invocation. The native-Windows hook needs none of this
-— see "Hook variant parity" below.
+process on every hook invocation (this cached Windows profile path is used
+regardless of `BEACON_TRANSPORT` for one thing: locating the widget's
+`config.json`, i.e. the `toast` level read about below — that lookup is
+independent of `BEACON_TRANSPORT`).
+
+The native-Windows hook (`hook.ps1`) has always written to its own
+local directory (it's already on the same box as the widget, so it never
+crossed a filesystem boundary) — there's no transport toggle for it.
+
+### The contract itself
 
 ```json
 {
   "sid": "<session_id>",
+  "source": "claude",
+  "host": "pc-wsl",
   "who": "nikita #a1b2",
   "task": "traffic-light widget",
   "state": "working|waiting|bg_done",
@@ -135,10 +173,12 @@ process on every hook invocation. The native-Windows hook needs none of this
 | Field | Meaning |
 |-------|---------|
 | `sid` | Claude Code `session_id` — also the filename (minus `.json`) |
-| `who` | `agent_type` if the hook payload has one, else the repo basename (`cwd`'s last path segment); a `#<last-4-of-sid>` tiebreaker is appended so two same-agent sessions still read as distinct. Only ever set from a main-session event (`UserPromptSubmit`/`Notification`/`Stop`) — a `SubagentStart`/`SubagentStop` never overwrites it |
+| `source` | **v2 addition (implemented).** The agent tool that produced this record, defaulting to `"claude"`, overridable via the `BEACON_SOURCE` env var. Written on every `write_sid()`/`Write-BeaconSidFile` call regardless of the `identity` parameter (it's a host-level invariant, not session "identity"). Defaults to `"claude"` on the widget side if absent (see [`architecture-v2.en.md`](architecture-v2.en.md) "v1 → v2 compatibility") |
+| `host` | **v2 addition (implemented).** The machine name that produced this record (`hostname`/`$env:COMPUTERNAME`, falling back to `"unknown"`). Also written on every write. Defaults, on the widget side, to the local machine name (local-dir consumer) or `"localhost"` (HTTP consumer, see [`serve.en.md`](serve.en.md)) if absent |
+| `who` | `agent_type` if the hook payload has one, else the repo basename (`cwd`'s last path segment); a `#<last-4-of-sid>` tiebreaker is appended so two same-agent sessions still read as distinct. Only ever set from a main-session event (`UserPromptSubmit`/`Notification`/`Stop`) — `SubagentStart`/`SubagentStop`/`PreToolUse`/`PostToolUse` never overwrite it |
 | `task` | First ~40 chars of the most recent user prompt (only `UserPromptSubmit` carries `prompt`; every other event preserves whatever `task` was already on file) |
-| `state` | One of `working` / `waiting` / `bg_done` — see [`lamp-semantics.en.md`](lamp-semantics.en.md) for the full transition table |
-| `ts` | Unix seconds of the last write — the widget uses this for age/staleness (`stale_minutes`, `drop_minutes`, `done_blink_seconds`) |
+| `state` | One of `working` / `waiting` / `bg_done` — see [`lamp-semantics.en.md`](lamp-semantics.en.md) for the full transition table. `PreToolUse`/`PostToolUse` (`touch`) only re-stamp `ts`; they never change this field |
+| `ts` | Unix seconds of the last write — the widget uses this for age/staleness: `working_max_minutes` for a `working` session, `stale_minutes`/`drop_minutes` for `waiting`/`bg_done` (see [`config.en.md`](config.en.md), [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware staleness"). `PreToolUse`/`PostToolUse` re-stamp this before/after every tool call without touching any other field |
 | `cwd` | Main session's working directory, as reported by the hook payload. Same "only main-session events set this" rule as `who` |
 | `msg` | Optional. Populated on `Stop` with a ~110-char snippet of `last_assistant_message`. Untouched by every other event, so it always reflects the last completed turn |
 
@@ -186,14 +226,14 @@ received, regardless of whether the sid-file write or toast succeeded.
 
 ## Hook variant parity
 
-`hook/beacon-hook.sh` (WSL) and `hook/beacon-hook.ps1` (native-Windows) both
-implement the full event set and state machine above — same 5 events, same
+`adapters/claude/hook.sh` (WSL) and `adapters/claude/hook.ps1` (native-Windows) both
+implement the full event set and state machine above — same 7 events, same
 `working`/`waiting`/`bg_done` states, same transition table, same
 `main_turn` + active-subagent-count bookkeeping, same never-raise guarantee.
 A few implementation notes where the Windows-native path necessarily
 differs in mechanism (not behavior):
 
-| Concern | `beacon-hook.sh` (bash) | `beacon-hook.ps1` (PowerShell) |
+| Concern | `hook.sh` (bash) | `hook.ps1` (PowerShell) |
 |---------|-------------------------|----------------------------------|
 | Reads the hook payload | From stdin | `[Console]::In.ReadToEnd()` |
 | Resolves `C:\Users\<user>\...` | Via `cmd.exe`/`powershell.exe`/`wslpath`, cached in `${TMPDIR}/claude-beacon/winprofile.cache` | Uses `$env:USERPROFILE` directly — no cross-OS resolution needed, already on Windows |
@@ -205,7 +245,7 @@ differs in mechanism (not behavior):
 | Toast | Shells out to `powershell.exe` for the WinRT toast block | Same WinRT toast XML, invoked in-process (no shell-out needed) — same `toast` config gating, same `BEACON_TOAST` env override |
 | Debug log | `${TMPDIR:-/tmp}/claude-beacon/debug.log` | `$env:TEMP\claude-beacon\debug.log` — same raw-payload-per-line format |
 
-`hook/beacon-hook.ps1` is bound via `windows/install-hook.ps1` (see
-[`install.en.md`](install.en.md)), not `hook/install.sh` — that installer
-targets WSL's `settings.json`, this one targets Windows' own.
+`adapters/claude/hook.ps1` is bound via `windows/install-hook.ps1` (see
+[`install.en.md`](install.en.md)), not `adapters/claude/install.sh` — that
+installer targets WSL's `settings.json`, this one targets Windows' own.
 </content>

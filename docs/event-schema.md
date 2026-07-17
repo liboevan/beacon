@@ -8,38 +8,48 @@
 配置项详见 [`config.md`](config.md),项目整体概览见仓库根目录的
 [`README.md`](../README.md)。
 
+> **v2 Phase 1(已在 `v2-phase1` 分支实现,见 [`serve.md`](serve.md)):**
+> 这份契约现在还有第三个消费者——`beacon-serve`(只读 HTTP,把某台生产者主机
+> 的 sessions 目录暴露给挂件的多 `sources` 消费者)。契约本身没有变,只是
+> 新增了 `source`/`host` 两个字段(见下文"每会话 sid 文件(契约本身)"),
+> 且 hook 写入 sid 文件的位置默认从跨文件系统的 Windows 挂载点改为了生产者
+> 主机自己的本地目录——见下文"sid 文件写入位置(`BEACON_TRANSPORT`)"。
+
 ## 架构:两个部件,一份契约
 
 Beacon 由两个各自独立的部件组成,它们共享**一份契约**:每个会话一个 JSON
 文件。彼此从不直接调用。
 
 ```
-Claude Code (WSL)                          Windows
-┌─────────────────────┐                    ┌──────────────────────────┐
-│ hook/beacon-hook.sh  │  写入 JSON 文件    │ windows/beacon-widget/   │
-│ (UserPromptSubmit /  │ ─────────────────► │ beacon-widget.exe        │
-│  Notification / Stop)│  每个 sid 一个文件 │ (WPF,每 1-2 秒轮询一次, │
-└─────────────────────┘                    │  归纳为三盏灯)           │
-                                            └──────────────────────────┘
-Claude Code (原生 Windows)                  Windows(同一台机器)
-┌─────────────────────┐                    ┌──────────────────────────┐
-│ hook/beacon-hook.ps1 │  写入 JSON 文件    │ windows/beacon-widget/   │
-│ (相同的 5 个事件)    │ ─────────────────► │ beacon-widget.exe        │
-│                      │  每个 sid 一个文件 │ (同一个文件,同一个      │
-└─────────────────────┘                    │  目录)                   │
-        │                                   └──────────────────────────┘
+Claude Code (WSL)                              Windows
+┌─────────────────────────┐                    ┌──────────────────────────┐
+│ adapters/claude/hook.sh  │  写入 JSON 文件    │ windows/beacon-widget/   │
+│ (UserPromptSubmit /      │ ─────────────────► │ beacon-widget.exe        │
+│  Notification / Stop /   │  每个 sid 一个文件 │ (WPF,每 1-2 秒轮询一次, │
+│  SubagentStart/Stop /    │                    │  归纳为三盏灯)           │
+│  PreToolUse/PostToolUse) │                    │                          │
+└─────────────────────────┘                    └──────────────────────────┘
+Claude Code (原生 Windows)                      Windows(同一台机器)
+┌─────────────────────────┐                    ┌──────────────────────────┐
+│ adapters/claude/hook.ps1 │  写入 JSON 文件    │ windows/beacon-widget/   │
+│ (相同的 7 个事件)        │ ─────────────────► │ beacon-widget.exe        │
+│                          │  每个 sid 一个文件 │ (同一个文件,同一个      │
+└─────────────────────────┘                    │  目录)                   │
+        │                                       └──────────────────────────┘
         └─ 同时触发一条 Windows toast 通知(由配置项 "toast" 控制是否触发)
 ```
 
-- **`hook/beacon-hook.sh`**——WSL 端的 hook。绑定到 Claude Code 的
+- **`adapters/claude/hook.sh`**——WSL 端的 hook。绑定到 Claude Code 的
   `UserPromptSubmit`、`Notification`、`Stop`、`SubagentStart`、
-  `SubagentStop` 这几个 hook 事件。每次事件触发时,它都会对该会话的状态
+  `SubagentStop`、`PreToolUse`、`PostToolUse` 这几个 hook 事件(后两个是
+  v2 收尾 Pass B 新增的保活 keep-alive,见下文"hook 消费的事件"表格里的
+  `touch`)。每次事件触发时,它都会对该会话的状态
   文件执行"读取-合并-写入",然后可选地通过 `powershell.exe` 互操作触发一条
   Windows toast 通知。
-- **`hook/beacon-hook.ps1`**——原生 Windows 端的 hook。同样的五个事件、同样
+- **`adapters/claude/hook.ps1`**——原生 Windows 端的 hook。同样的七个事件、同样
   的读取-合并-写入逻辑、同样的 toast 触发条件——只是直接跑在 PowerShell 里,
   不需要经过 WSL/互操作这一步,因为 Claude Code 和 toast 相关 API 本来就在
-  同一台机器上。具体如何与 `beacon-hook.sh` 保持行为一致,详见下文"两个
+  同一台机器上。具体如何与 `hook.sh` 保持行为一致,详见下文"两个
   hook 变体的对等关系"。
 - **`windows/beacon-widget/`**——一个编译后的 C# WPF 应用
   (`beacon-widget.exe`)。它按计时器轮询会话状态目录,把每个会话文件归纳为
@@ -53,8 +63,8 @@ Claude Code 既可以跑在 WSL 里,也可以原生跑在 Windows 上(挂件无�
 
 ## hook 消费的事件
 
-hook(WSL 用 `hook/beacon-hook.sh`,原生 Windows 用 `hook/beacon-hook.ps1`——
-见下文"两个 hook 变体的对等关系")绑定了五个 Claude Code hook 事件:
+hook(WSL 用 `adapters/claude/hook.sh`,原生 Windows 用 `adapters/claude/hook.ps1`——
+见下文"两个 hook 变体的对等关系")绑定了七个 Claude Code hook 事件:
 
 | 事件 | hook 读取的字段 | 用途 |
 |-------|------------------------|----------|
@@ -63,13 +73,15 @@ hook(WSL 用 `hook/beacon-hook.sh`,原生 Windows 用 `hook/beacon-hook.ps1`—�
 | `Stop` | `hook_event_name`、`session_id`、`cwd`、`agent_type`、`last_assistant_message` | 结束一个回合:`main_turn = ended`;若子任务仍活跃则 `state = working`,否则为 `waiting`。`msg` 取自 `last_assistant_message` 约 110 字符的片段 |
 | `SubagentStart` | `hook_event_name`、`session_id`、`agent_id` | 把 `agent_id` 加入该主会话的活跃子任务集合;`state = working` |
 | `SubagentStop` | `hook_event_name`、`session_id`、`agent_id`、`exit_reason` | 把 `agent_id` 从活跃子任务集合中移除;若这次移除让集合归零且主回合已结束,则 `state = bg_done`,否则为 `working` |
+| `PreToolUse` | `hook_event_name`、`session_id` | **保活(keep-alive,v2 收尾 Pass B)**:共享引擎的 `touch` 操作——只重新盖 `ts` 戳,`state` 及其他字段原样不动。若该 sid 尚无记录文件(理论上不该发生,`turn_start` 应该已经先写过),静默跳过 |
+| `PostToolUse` | `hook_event_name`、`session_id` | 与 `PreToolUse` 相同的 `touch` 操作——两者都绑定,让 `ts` 在每次工具调用前后都刷新一次 |
 
 `session_id` 始终是**主**会话的 id,即便在 `SubagentStart`/`SubagentStop`
 事件里也是如此——hook 正是靠这个来给自己的内部每会话记录建立索引(详见
 [`lamp-semantics.md`](lamp-semantics.md)的状态机)。`SubagentStart`/
 `SubagentStop` 载荷里的 `agent_type`/`cwd` 描述的是*子任务*本身,而不是父
 会话,所以 hook 刻意不会用它们去覆盖 sid 文件的 `who`/`cwd` 字段(见
-`beacon-hook.sh` 的 `write_sid()` 中的 `identity=False`)。
+`hook.sh` 的 `write_sid()` 中的 `identity=False`)。
 
 任何其他 `hook_event_name` 都会被静默忽略(绝不抛错契约:无论如何 hook
 总是以退出码 0 结束)。
@@ -86,8 +98,9 @@ hook(WSL 用 `hook/beacon-hook.sh`,原生 Windows 用 `hook/beacon-hook.ps1`—�
 | `all`          | 在 `Notification` 和 `Stop` 上都弹 toast |
 | `off`          | 从不弹 toast |
 
-`UserPromptSubmit`、`SubagentStart`、`SubagentStop` 无论如何都不会弹 toast——
-一个后台完成的 toast 提醒是一个合理的未来增强方向,目前尚未实现。
+`UserPromptSubmit`、`SubagentStart`、`SubagentStop`、`PreToolUse`、
+`PostToolUse` 无论如何都不会弹 toast——一个后台完成的 toast 提醒是一个
+合理的未来增强方向,目前尚未实现。
 
 环境变量 `BEACON_TOAST`(`red`/`all`/`off`)会覆盖配置文件中的设置,便于
 快速手动测试(见 [`install.md`](install.md)"手动测试"一节)。
@@ -99,7 +112,18 @@ hook 与挂件的加载器一样,容忍 `config.json` 中的 `//` 注释和尾�
 
 ## 每会话 sid 文件(契约本身)
 
-每个会话对应一个 JSON 文件,以 Claude Code 的 `session_id` 命名:
+每个会话对应一个 JSON 文件,以 Claude Code 的 `session_id` 命名。
+
+### sid 文件写入位置(`BEACON_TRANSPORT`)
+
+**v2 Phase 1 默认(已实现,`v2-phase1` 分支)**:`adapters/claude/hook.sh`(WSL)
+写入**本机本地**目录——`$BEACON_LOCAL_SESSIONS_DIR`,默认
+`$HOME/.beacon/sessions`——不再跨文件系统写到 Windows 挂载点,这样
+[`beacon-serve`](serve.md)(跑在同一台主机上)可以直接读取它。
+
+设置 `BEACON_TRANSPORT=windows-mount` 可以恢复完整的 v1 行为(见下表)——
+作为一个仍然受支持的兜底路径,不依赖 `beacon-serve`/挂件的 HTTP `sources`
+就能继续工作:
 
 ```
 Windows 路径: C:\Users\<user>\.beacon\sessions\<sid>.json
@@ -111,12 +135,20 @@ Windows 用户名会在 hook 运行时动态解析(先用
 `powershell.exe -Command '$env:USERPROFILE'`,再不行用 `wslpath -u`)——
 没有任何硬编码,解析结果会按运行缓存到
 `${TMPDIR:-/tmp}/claude-beacon/winprofile.cache`,避免每次 hook 调用都要
-新起一个 Windows 进程。原生 Windows 的 hook 完全不需要这套流程——详见
-下文"两个 hook 变体的对等关系"。
+新起一个 Windows 进程(不论 `BEACON_TRANSPORT` 取值如何,这个缓存的 Windows
+profile 路径始终用于定位挂件的 `config.json`,即下文"toast 通知"读取的
+`toast` 级别——这一点与 `BEACON_TRANSPORT` 无关)。
+
+原生 Windows 的 hook(`hook.ps1`)一直就是写本机本地目录(它和挂件
+本来就在同一台机器上,从未跨过文件系统),所以没有对应的 transport 开关。
+
+### 契约本身
 
 ```json
 {
   "sid": "<session_id>",
+  "source": "claude",
+  "host": "pc-wsl",
   "who": "nikita #a1b2",
   "task": "traffic-light widget",
   "state": "working|waiting|bg_done",
@@ -129,10 +161,12 @@ Windows 用户名会在 hook 运行时动态解析(先用
 | 字段 | 含义 |
 |-------|------|
 | `sid` | Claude Code 的 `session_id`——同时也是文件名(去掉 `.json`) |
-| `who` | 如果 hook 载荷里有 `agent_type` 就用它,否则用仓库目录名(`cwd` 的最后一段路径);末尾会附加一个 `#<sid 最后 4 位>` 的区分符,让两个同名 agent 的会话依然能区分开来。只会由主会话事件(`UserPromptSubmit`/`Notification`/`Stop`)设置——`SubagentStart`/`SubagentStop` 从不会覆盖它 |
+| `source` | **v2 新增(已实现)。** 产生这条记录的 agent 工具,默认 `"claude"`,可用 `BEACON_SOURCE` 环境变量覆盖。每次 `write_sid()`/`Write-BeaconSidFile` 调用都会写入,与 `identity` 参数无关(它是主机级别的不变量,不是会话"身份"字段)。缺失时挂件按 `"claude"` 默认(见 [`architecture-v2.md`](architecture-v2.md)"v1 → v2 的兼容性") |
+| `host` | **v2 新增(已实现)。** 产生这条记录的机器名(`hostname`/`$env:COMPUTERNAME`,解析失败则 `"unknown"`)。同样每次写入都会带上。缺失时挂件按本机主机名(本地目录消费者)或 `"localhost"`(HTTP 消费者,见 [`serve.md`](serve.md))默认 |
+| `who` | 如果 hook 载荷里有 `agent_type` 就用它,否则用仓库目录名(`cwd` 的最后一段路径);末尾会附加一个 `#<sid 最后 4 位>` 的区分符,让两个同名 agent 的会话依然能区分开来。只会由主会话事件(`UserPromptSubmit`/`Notification`/`Stop`)设置——`SubagentStart`/`SubagentStop`/`PreToolUse`/`PostToolUse` 从不会覆盖它 |
 | `task` | 最近一次用户提示词的前约 40 个字符(只有 `UserPromptSubmit` 携带 `prompt`;其他每个事件都保留文件里原有的 `task`) |
-| `state` | `working` / `waiting` / `bg_done` 三者之一——完整转换表见 [`lamp-semantics.md`](lamp-semantics.md) |
-| `ts` | 最后一次写入的 Unix 秒数——挂件用它来判断年龄/是否过期(`stale_minutes`、`drop_minutes`、`done_blink_seconds`) |
+| `state` | `working` / `waiting` / `bg_done` 三者之一——完整转换表见 [`lamp-semantics.md`](lamp-semantics.md)。`PreToolUse`/`PostToolUse`(`touch`)只重新盖 `ts` 戳,绝不改变这个字段 |
+| `ts` | 最后一次写入的 Unix 秒数——挂件用它来判断年龄/是否过期。对 `working` 会话用 `working_max_minutes`;对 `waiting`/`bg_done` 用 `stale_minutes`/`drop_minutes`(见 [`config.md`](config.md)、[`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期")。`PreToolUse`/`PostToolUse` 会在每次工具调用前后重新盖这个戳,而不改变其他任何字段 |
 | `cwd` | 主会话的工作目录,取自 hook 载荷。与 `who` 遵循同样的"只有主会话事件才会设置"规则 |
 | `msg` | 可选。在 `Stop` 时填入 `last_assistant_message` 约 110 字符的片段。其他每个事件都不会改动它,因此它始终反映最近一个已完成回合的内容 |
 
@@ -177,13 +211,13 @@ ${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json
 
 ## 两个 hook 变体的对等关系
 
-`hook/beacon-hook.sh`(WSL)和 `hook/beacon-hook.ps1`(原生 Windows)都完整
-实现了上面的全部事件集合和状态机——同样的 5 个事件、同样的
+`adapters/claude/hook.sh`(WSL)和 `adapters/claude/hook.ps1`(原生 Windows)都完整
+实现了上面的全部事件集合和状态机——同样的 7 个事件、同样的
 `working`/`waiting`/`bg_done` 三态、同样的转换表、同样的 `main_turn` + 活跃
 子任务计数记录、同样的绝不抛错保证。以下是两者在实现机制上(而非行为上)
 必然不同的几处说明:
 
-| 关注点 | `beacon-hook.sh`(bash) | `beacon-hook.ps1`(PowerShell) |
+| 关注点 | `hook.sh`(bash) | `hook.ps1`(PowerShell) |
 |---------|-------------------------|----------------------------------|
 | 读取 hook 载荷 | 从标准输入 | `[Console]::In.ReadToEnd()` |
 | 解析 `C:\Users\<user>\...` | 依次尝试 `cmd.exe`/`powershell.exe`/`wslpath`,缓存到 `${TMPDIR}/claude-beacon/winprofile.cache` | 直接使用 `$env:USERPROFILE`——不需要跨系统解析,本来就已经在 Windows 上 |
@@ -195,7 +229,7 @@ ${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json
 | Toast | 通过 shell 调用 `powershell.exe` 执行 WinRT toast 代码块 | 同样的 WinRT toast XML,进程内直接调用(不需要 shell 调用)——同样的 `toast` 配置判断,同样的 `BEACON_TOAST` 环境变量覆盖 |
 | 调试日志 | `${TMPDIR:-/tmp}/claude-beacon/debug.log` | `$env:TEMP\claude-beacon\debug.log`——同样的"每行一个原始载荷"格式 |
 
-`hook/beacon-hook.ps1` 通过 `windows/install-hook.ps1`(见
-[`install.md`](install.md))绑定,而不是 `hook/install.sh`——后者面向的是
-WSL 的 `settings.json`,前者面向的才是 Windows 自身的。
+`adapters/claude/hook.ps1` 通过 `windows/install-hook.ps1`(见
+[`install.md`](install.md))绑定,而不是 `adapters/claude/install.sh`——后者
+面向的是 WSL 的 `settings.json`,前者面向的才是 Windows 自身的。
 </content>

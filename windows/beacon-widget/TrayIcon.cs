@@ -314,7 +314,13 @@ public sealed class TrayIcon : IDisposable
     // config reload) never leaks a tray icon. The caller (MainWindow) always
     // calls Show() again right after this, which re-adds whatever slots this
     // just (re)built -- see ApplyMode()/Render().
-    public void UpdateState(LampEffect red, LampEffect amber, LampEffect green, bool blinkPhaseOn, BeaconConfig cfg, string tooltip)
+    // redEscalated (v2 polish -- see docs/lamp-semantics.md
+    // "Red-escalation"): the red lamp's "on" phase renders brighter
+    // (BeaconConfig.Brighten) once the currently-waiting session has been
+    // red for at least red_escalate_minutes. Defaults to false so any other
+    // (hypothetical future) caller not passing it renders exactly as
+    // before this feature existed.
+    public void UpdateState(LampEffect red, LampEffect amber, LampEffect green, bool blinkPhaseOn, BeaconConfig cfg, string tooltip, bool redEscalated = false)
     {
         var style = cfg.TrayStyle == "separate" ? "separate" : "combined";
         if (!string.Equals(style, _style, StringComparison.Ordinal))
@@ -324,15 +330,17 @@ public sealed class TrayIcon : IDisposable
             _slots = BuildSlots(style);
         }
 
+        var redOnHex = redEscalated ? BeaconConfig.Brighten(cfg.Colors.Red) : cfg.Colors.Red;
+
         if (style == "separate")
         {
-            UpdateSlot(FindSlot(ID_RED), red, blinkPhaseOn, cfg.Colors.Red, ResolveSeparateOffHex(cfg, cfg.Colors.Red), tooltip);
+            UpdateSlot(FindSlot(ID_RED), red, blinkPhaseOn, redOnHex, ResolveSeparateOffHex(cfg, cfg.Colors.Red), tooltip);
             UpdateSlot(FindSlot(ID_AMBER), amber, blinkPhaseOn, cfg.Colors.Amber, ResolveSeparateOffHex(cfg, cfg.Colors.Amber), tooltip);
             UpdateSlot(FindSlot(ID_GREEN), green, blinkPhaseOn, cfg.Colors.Green, ResolveSeparateOffHex(cfg, cfg.Colors.Green), tooltip);
         }
         else
         {
-            UpdateCombinedSlot(FindSlot(ID_COMBINED), red, amber, green, blinkPhaseOn, cfg, tooltip);
+            UpdateCombinedSlot(FindSlot(ID_COMBINED), red, amber, green, blinkPhaseOn, cfg, tooltip, redOnHex);
         }
     }
 
@@ -410,14 +418,14 @@ public sealed class TrayIcon : IDisposable
         _slots.Clear();
     }
 
-    private void UpdateCombinedSlot(Slot slot, LampEffect red, LampEffect amber, LampEffect green, bool blinkPhaseOn, BeaconConfig cfg, string tooltip)
+    private void UpdateCombinedSlot(Slot slot, LampEffect red, LampEffect amber, LampEffect green, bool blinkPhaseOn, BeaconConfig cfg, string tooltip, string redOnHex)
     {
-        var signature = (red, amber, green, blinkPhaseOn, cfg.Colors.Red, cfg.Colors.Amber, cfg.Colors.Green, cfg.Colors.Off, cfg.OffStyle, tooltip);
+        var signature = (red, amber, green, blinkPhaseOn, redOnHex, cfg.Colors.Amber, cfg.Colors.Green, cfg.Colors.Off, cfg.OffStyle, tooltip);
         if (slot.Added && signature.Equals(slot.LastSignature)) return;
         slot.LastSignature = signature;
 
         byte[] png;
-        try { png = RenderCombinedPng(cfg, red, amber, green, blinkPhaseOn); }
+        try { png = RenderCombinedPng(cfg, red, amber, green, blinkPhaseOn, redOnHex); }
         catch { return; } // best-effort -- keep whatever icon is currently installed
 
         InstallIcon(slot, png, tooltip);
@@ -524,7 +532,7 @@ public sealed class TrayIcon : IDisposable
         return pen;
     }
 
-    private static byte[] RenderCombinedPng(BeaconConfig cfg, LampEffect red, LampEffect amber, LampEffect green, bool blinkPhaseOn)
+    private static byte[] RenderCombinedPng(BeaconConfig cfg, LampEffect red, LampEffect amber, LampEffect green, bool blinkPhaseOn, string redOnHex)
     {
         const int size = 32;
         const double dotSize = 8;
@@ -545,7 +553,7 @@ public sealed class TrayIcon : IDisposable
             // the off-tint is brightened (ResolveCombinedOffHex) to keep an
             // off lamp legible against an arbitrary taskbar color without it.
 
-            DrawDot(dc, startX, y, dotSize, ResolveBrush(red, blinkPhaseOn, cfg.Colors.Red, ResolveCombinedOffHex(cfg, cfg.Colors.Red)));
+            DrawDot(dc, startX, y, dotSize, ResolveBrush(red, blinkPhaseOn, redOnHex, ResolveCombinedOffHex(cfg, cfg.Colors.Red)));
             DrawDot(dc, startX + dotSize + gap, y, dotSize, ResolveBrush(amber, blinkPhaseOn, cfg.Colors.Amber, ResolveCombinedOffHex(cfg, cfg.Colors.Amber)));
             DrawDot(dc, startX + 2 * (dotSize + gap), y, dotSize, ResolveBrush(green, blinkPhaseOn, cfg.Colors.Green, ResolveCombinedOffHex(cfg, cfg.Colors.Green)));
         }

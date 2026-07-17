@@ -10,13 +10,15 @@
   What it does:
     1. Backs up %USERPROFILE%\.claude\settings.json before touching it (same
        settings.json.beacon-backup-<ts> convention as install-hook.ps1).
-    2. Removes ONLY Beacon's command entries (matched by ..\hook\beacon-hook.ps1's
-       absolute path) from the UserPromptSubmit / Notification / Stop hook
-       groups. Any other hook bound on those events is left completely
-       untouched, as is every other settings.json key. A hook-group that
-       only ever contained Beacon's entry is dropped entirely; groups with
-       other entries keep those entries; already-empty groups are left
-       as-is.
+    2. Removes ONLY Beacon's command entries (matched by
+       ..\adapters\claude\hook.ps1's absolute path) from the
+       UserPromptSubmit / Notification / Stop / SubagentStart /
+       SubagentStop / PreToolUse / PostToolUse hook
+       groups -- the same 7 events install-hook.ps1 binds. Any other hook
+       bound on those events is left completely untouched, as is every
+       other settings.json key. A hook-group that only ever contained
+       Beacon's entry is dropped entirely; groups with other entries keep
+       those entries; already-empty groups are left as-is.
     3. Deletes the login-startup shortcut
        (%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Beacon.lnk)
        if present.
@@ -32,7 +34,7 @@
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
-$HookPs1 = Join-Path $RepoRoot "hook\beacon-hook.ps1"
+$HookPs1 = Join-Path $RepoRoot "adapters\claude\hook.ps1"
 
 $SettingsFile = if ($env:CLAUDE_SETTINGS_FILE) { $env:CLAUDE_SETTINGS_FILE } else { Join-Path $env:USERPROFILE ".claude\settings.json" }
 
@@ -58,7 +60,7 @@ if (-not (Test-Path $SettingsFile)) {
 
     $removedAny = $false
 
-    foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop")) {
+    foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse")) {
         if (-not $hooksHash.ContainsKey($eventName)) { continue }
         $groups = @($hooksHash[$eventName])
         $newGroups = @()

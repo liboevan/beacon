@@ -4,9 +4,12 @@
 
 本文是 Beacon 三色灯模型的权威规范——既包括 hook 端的每会话状态机,也包括
 挂件如何把这些状态渲染出来。如果本文与代码
-(`hook/beacon-hook.sh`、`hook/beacon-hook.ps1`、
+(`adapters/claude/hook.sh`、`adapters/claude/hook.ps1`、
+`adapters/_lib/beacon_adapter_engine.py`(状态机实际落地的地方)、
 `windows/beacon-widget/LampReducer.cs`、`windows/beacon-widget/MainWindow.cs`、
-`windows/beacon-widget/TrayIcon.cs`)有分歧,说明其中一个错了——两边都要修。
+`windows/beacon-widget/TrayIcon.cs`、`windows/beacon-widget/LampEffectsState.cs`、
+`windows/beacon-widget/BorderHealthState.cs`)
+有分歧,说明其中一个错了——两边都要修。
 另见 [`event-schema.md`](event-schema.md)了解这些状态被写入的每会话 JSON
 契约的确切格式,[`config.md`](config.md)了解每一个挂件/hook 配置项,以及仓库
 根目录的 [`README.md`](../README.md)了解项目整体概览。
@@ -33,7 +36,7 @@
 
 ## 每会话状态机(hook 端)
 
-hook(`hook/beacon-hook.sh` 以及行为完全一致的 `hook/beacon-hook.ps1`)会
+hook(`adapters/claude/hook.sh` 以及行为完全一致的 `adapters/claude/hook.ps1`)会
 按主会话(以 `session_id` 为键)维护两项内部记录——从不直接暴露给挂件,仅
 用于决定该写入什么样的 `state`:
 
@@ -95,6 +98,10 @@ sid 文件的 `state` 字段永远精确地是 `working` / `waiting` / `bg_done`
 | 黄 | 没有会话处于 `bg_done`(或唯一处于 `bg_done` 的会话已经过期) | ≥1 个 `bg_done` 会话已经过了短暂的闪烁窗口,从此之后一直保持常亮 | 某个 `bg_done` 会话进入该状态的时间在 `done_blink_seconds` 之内 |
 | 绿 | 没有会话处于 `working` | ≥1 个会话处于 `working`——纯色显示(`working_effect: "solid"`,默认)或呼吸式渐隐渐显(`working_effect: "pulse"`) | — |
 
+**注意**:`working` 会话的"灭"/"过期"判定用的是 `working_max_minutes`,
+*不是* `stale_minutes`——见下面"状态感知的过期"一节。红/黄两灯(`waiting`/
+`bg_done`)不受影响,仍然用 `stale_minutes`/`drop_minutes`。
+
 `working_effect: "pulse"` 只是浮窗挂件自身的渲染选项(上表中灯的 灭/常亮
 *状态*本身不受影响)。托盘图标里的迷你灯无论 `working_effect` 是什么,绿灯
 永远以纯色 常亮/灭 呈现——在那么小的托盘图标尺寸上做动画,重绘开销并不
@@ -138,6 +145,208 @@ hook 的读-合并-写过程)不会让灯出现可见的闪烁。
 (100%、125%、150%、……)下都能正确布局和渲染,不仅限于 100%——布局完全基于
 设备无关单位(`StackPanel` + margin,没有硬编码的像素位置),窗口被拖到缩放
 比例不同的显示器上时也会正确重新布局。
+
+## 状态感知的过期(State-aware staleness,v2 收尾 Pass B)
+
+**修的是哪个 bug**:hook 只在**事件**(`turn_start`/`notify`/`turn_end`/
+`subagent_*`)发生时才重新盖 `ts` 戳。一次长回合如果中途没有任何子事件
+(没有工具调用、没有子任务),它的 `ts` 就会在没有任何真实进展的假象下,先
+超过 `stale_minutes`(灯不再计入统计,熄灭)、再超过 `drop_minutes`(文件被
+删除)——即便这个会话其实还在真实、持续地运行。它真正的"结束信号"是 hook
+的 `Stop` 事件,从来都不是一个超时。
+
+**修法**:`working` 状态不再用 `stale_minutes`/`drop_minutes` 这两个短
+cutoff 判定"是否还算活跃"/"是否该删文件"——它改用一个独立、宽松得多的安全
+上限 `working_max_minutes`(默认 720 分钟 = 12 小时;0 = 永不过期)。`waiting`
+和 `bg_done` 不受影响,因为它们本来就是"在等 Evan"的状态——如果真的被
+放弃了,理应仍然按原来的短 cutoff 清除。这个区分统一实现在
+`windows/beacon-widget/Staleness.cs` 里,被三个消费点共用:`SessionStore.Load`
+(本地目录模式的"删文件"判定)、`SessionStore.FilterFresh`(HTTP 多源模式,
+只过滤、从不删除)、`LampReducer.Reduce`("是否计入灯"的活跃判定)——三处
+共用同一份判断逻辑,不会出现"这里按 working 特殊对待、那里没有"的不一致。
+本地目录模式和 HTTP 多源消费模式都走这同一份 `Staleness` 逻辑。
+
+**生产者侧的配套修复(保活)**:光是把 cutoff 放宽还不够——见
+`adapters/claude/README.md`"Keep-alive"一节:`PreToolUse`/`PostToolUse`
+两个 Claude Code 事件现在也绑定到共享引擎的 `touch` 操作,在每次工具调用前后
+重新盖 `ts` 戳(只动 `ts`,绝不改变 `state`),这样一次真正忙碌(在不断调用
+工具)的长回合根本不需要依赖 `working_max_minutes` 这个安全网就能保持
+新鲜——`working_max_minutes` 因此只会在 hook 真的崩溃/`Stop` 从未触发的
+极端情况下才起作用。
+
+## 灯效增强(v2 polish)
+
+在上面"效果呈现"描述的 灭/常亮/闪烁 三态模型之上,又加了 4 个细分效果,
+全部只在挂件这一侧实现(hook 完全不需要改动),各自有独立的 `config.json`
+开关,默认全部开启(`red_escalate_minutes` 默认 `5`,`0` 表示关闭)。实现在
+`windows/beacon-widget/LampEffectsState.cs`——一个纯的、可脱离窗口/
+Dispatcher 单测的追踪类,专门补上 `LampReducer`(有意设计成无状态、单次
+归纳,见其类注释)不做的"跨轮询对比"这部分。
+
+### 绿灯确认脉冲(green-pulse)
+
+一个会话保持 `working`(绿灯已经常亮),但它的记录 `ts` 在两次轮询之间前进了
+——也就是"发生了新事件,但灯的颜色没有变"(例如新的一轮开始了,或者主回合
+已结束但子任务仍在跑)——这时绿灯会短促脉冲约 3 次,然后恢复常亮。这正是
+Evan 要的"有事发生但颜色没变"的确认信号。
+
+- 逐 `(host, sid)` 跟踪上一次观测到的 `ts`;必须存在一次此前的基线之后,
+  一次 `ts` 的正向变化才会触发——**首次看到某个会话**(还没有基线)绝不触发,
+  单纯的轮询抖动(`ts` 没变)也绝不触发。
+- 只有当绿灯在这次轮询*前后*都已经是常亮(不是刚刚从灭转亮)时才会触发——
+  刚点亮的那次转变属于下面的"入场脉冲",两者靠这条判断互斥,不会在同一次
+  转变上重复触发。
+- 配置项:`green_pulse_on_update`(默认 `true`)。
+- 只在**浮窗挂件**上渲染,与 `working_effect` 已有的先例一致(见下文
+  "托盘限制")——托盘的迷你绿灯始终以纯色显示。
+
+### 入场脉冲(entry-pulse)
+
+某盏灯的*已提交*(即实际渲染出的、防抖之后的)效果在这次轮询从"灭"变成
+"点亮"(常亮或闪烁)时,给一次简短的脉冲,呼应红灯已有的闪烁和黄灯已有的
+短暂闪烁再转常亮。红灯本来就会闪烁、黄灯本来就有入场闪烁,所以实际上这个
+效果主要体现在**绿灯**首次点亮的那一刻——这也是 Evan 明确要的效果。
+
+- 配置项:`entry_pulse`(默认 `true`)。
+- 只在**浮窗挂件**上渲染,理由同绿灯确认脉冲。
+- 与绿灯确认脉冲共用同一个脉冲动画(`MainWindow.TriggerGreenAckPulse`)——
+  两者本质上都是"绿灯,请给我一个短促的确认",只是触发条件不同。
+
+### 红灯升级(red-escalation)
+
+一个 `waiting`(红)会话如果无人理会的时间超过 `red_escalate_minutes`
+(默认 `5` 分钟,`0` = 关闭),它的闪烁会"升级"一级——变得更亮更醒目
+(`BeaconConfig.Brighten`,红灯点亮色朝白色方向提亮),而不是无限循环地
+越来越夸张——**只升级这一级**,到此为止,不会持续加码到令人烦躁的地步。
+
+计时基准**不是**记录本身的 `ts`,而是挂件自己的"首次观测到该会话进入
+`waiting`"时钟。原因:共享引擎(`adapters/_lib/beacon_adapter_engine.py`,
+`adapters/claude/hook.sh`/`hook.ps1` 最终都会调用到它)的 `write_sid()` 在
+*每一次*写入时都会无条件把 `ts` 刷新为当前时间——包括一次空闲的 `Notification`
+在会话已经是 `waiting` 的情况下重新确认"还是 waiting"这种写入。如果直接用
+`ts` 做"进入等待多久了"的基准,这类重复确认会不断把计时器清零,导致会话
+可能永远都升级不了。挂件因此改为逐 `(host, sid)` 自己记录"第一次看到这个
+会话处于 `waiting`"的时间;一旦该会话离开 `waiting`,这条记录就会被清除
+(见 `LampEffectsState.PruneMissing`),下次再进入 `waiting` 就是一个全新的
+计时起点,而不是接着算。
+
+- 配置项:`red_escalate_minutes`(默认 `5`;`0` = 关闭)。
+- 同时应用在**浮窗挂件和两种托盘样式**上——只是把"点亮"色换成一个更亮的
+  变体,不改变闪烁节奏,所以不需要额外的定时器,两个呈现表面都能直接复用
+  同一份颜色解析逻辑(`MainWindow.SetDot` / `TrayIcon.UpdateState` 的
+  `redEscalated` 参数)。
+
+### 空闲心跳(idle-heartbeat)
+
+当三盏灯**全部**处于灭的状态、并且**至少有一个已启用的 source 被确认为
+健康**(也就是没有任何会话,而且挂件真的能看到这一点)时,在三个灯珠上
+叠加一个非常轻微、非常缓慢的"存活"呼吸效果,这样 Evan 能一眼分辨"挂件本身
+还活着,只是没有会话"和"挂件已经卡死/崩溃了"这两种情况。这个呼吸效果刻意
+做得比任何真实的灯效更淡、更慢(振幅 `1.0→0.65`、半周期 4 秒,对比
+`working_effect: "pulse"` 的 `1.0→0.35`、半周期 1.4 秒),绝不会被误认成
+某盏灯真的亮了。
+
+- 配置项:`idle_heartbeat`(默认 `true`)。
+- 只在**浮窗挂件**上渲染。托盘图标的重绘模型是"仅当渲染签名变化时才重绘"
+  (见 `TrayIcon.UpdateState` 的 `signature` 判重),没有持续动画的机制——
+  要在托盘上做出同样效果,需要专门加一条重绘循环,超出了这次改动的范围,
+  故意留给浮窗单独实现,这里明确记录这个限制,而不是强行在托盘上做一个
+  笨拙的近似。
+
+**空闲心跳与边框健康度的耦合(v2 wrap-up Pass C 修复)**:在这次改动之前,
+只要三盏灯全灭,心跳就会播放——这错误地包含了"所有已启用 source 都不可达"
+的情形(此时根本没有任何数据,而不是真正的"平静空闲")。现在心跳要求**同时**
+满足"没有活跃会话"(三盏灯全灭,不变)**以及**"至少有一个已启用的 source
+被确认健康"(`BorderHealthResult.AnyHealthySource`——见下文"挂件边框健康度")
+——`LampEffectsState.ShouldShowIdleHeartbeat` 现在把这个作为显式的第三个
+参数。所有 source 都宕机的挂件会改为显示 blackout 边框(见下文),并且**不会**
+播放心跳:此时三盏灯应当被读作"未知/不可信",而绝不是被错误地读作"一切
+平静"。
+
+## 挂件边框健康度(v2 wrap-up Pass C)
+
+外壳**边框**(整个挂件的外框——`border_thickness`/`border_color`,见上文
+"外壳边框"一节——绝不是三个灯珠本身)是叠加在以上所有内容之上的第二个、
+独立的信号:一个横跨每一个当前**已启用** source 的**聚合**可达性通道,
+刻意与三盏灯**正交**。三盏灯回答的是"这个挂件当前能看到的会话里发生了什么";
+边框回答的是"这个挂件当前是否真的能看到任何东西——从它本应监视的每一个
+source"。一个宕机的 source 原本可能会把一个真正处于红色/waiting 状态的会话
+隐藏在一片平静的"三盏灯全灭"背后——边框就是那个独立信号,告诉你不要相信
+那个"平静"的读数。实现在 `windows/beacon-widget/BorderHealthState.cs`
+(一个纯粹的、跨轮询保留历史的追踪器,与 `LampEffectsState` 同样"一个实例
+贯穿挂件整个生命周期"的形态),由 `MainWindow.ApplyBorderHealth` 应用。
+
+**两种模式下的 source**:在 HTTP 多源模式下(配置了 `sources`——见
+[`architecture-v2.md`](architecture-v2.md)"挂件:多源消费者"),每一个配置好
+的 `sources` 条目就是它自己的一个 source,以 `url` 为键,每次轮询都从
+`HttpSourcePoller` 自己的按 source 的 `Ok`/`Enabled` 结果取值(绝不会抛出
+异常——见该类自己的按 source 降级契约)。**本地目录模式完全没有 `sources`
+列表**——此时存在一个隐式的单一本地 source
+(`BorderHealthState.LocalSourceKey`),它的健康度就是本地 sessions 目录读取
+本身的成功/失败:`SessionStore.Load` 现在多了一个 `out bool ok` 信号,只有
+目录枚举本身抛出异常(真正的读取失败——权限错误、I/O 错误等)时才为
+`false`;目录尚不存在(还从未写入过任何东西)或只是为空(没有活跃会话)都
+**不算**失败。因此,对边框健康度而言,一次本地读取失败会被当成"那个隐式的
+唯一 source 宕机了"来处理——这里记录的正是它相当于 HTTP source 按 source
+降级的本地目录版本。
+
+**3 种处理效果**(`BorderTreatment`——`Healthy` / `Degraded` / `Blackout`),
+每次轮询根据当前已启用 source 集合去抖动后(见下文)的健康度计算一次:
+
+| 处理效果 | 触发条件 | 边框外观 |
+|-----------|------|--------------|
+| `Healthy` | 每一个已启用 source 都可达(或者 `border_health_enabled: false`,或者压根没有任何已启用的 source) | 朴素的、按配置显示的外观(`border_color`/`border_thickness`)——与这个功能出现之前完全一致 |
+| `Degraded` | ≥1 个已启用 source 宕机,但 ≥1 个仍然正常 | 边框颜色在 `border_color` 和 `border_degraded_color`(默认是中性的石板蓝 `#5B7A99`)之间缓慢脉动(半周期 1.6 秒) |
+| `Blackout` | **每一个**已启用 source 都宕机 | 边框颜色在一个近黑的中性色调和 `border_blackout_color`(默认是中性的浅灰/银色 `#C9CDD3`)之间更快地脉动(半周期 0.8 秒)——一种需要注意的状态 |
+
+**刻意绝不使用红/黄色调**——两种脉动颜色都是刻意选用的中性色调(石板蓝、
+灰/银色),专门为了让边框绝不会被误认成一盏点亮的红灯(`waiting`)或黄灯
+(`bg_done`);边框传达的是可达性,灯传达的是会话状态,把两者的颜色混在
+一起会模糊这个区分。这个脉动本身(在外壳 `Border` 的 `BorderBrush` 上做的
+一个 `ColorAnimation`)就是用来把"边框健康度状态"和三盏灯自己的
+灭/常亮/闪烁词汇区分开的那个"图案/动画"线索。
+
+**去抖动(不闪烁)**:一个 source 只有在连续 `border_health_debounce_failures`
+(默认 `3`)次轮询失败之后才会被**判定**为宕机——单次抖动绝不会翻转边框。
+恢复永远是立即生效:下一次轮询一旦成功,就会立刻清除该 source 的宕机状态,
+恢复方向上没有去抖动。这种不对称("判定宕机要慢,恢复要快")就是整个"不
+闪烁"契约的核心——见 `BorderHealthState` 自己的类注释。
+
+**被禁用的 source 永远不算"宕机"**——设置菜单 Sources 子菜单(见下文"设置
+菜单")里被取消勾选(`"enabled": false`)的 `sources` 条目会被完全排除在
+聚合计算之外,绝不会贡献一次失败,所以有意暂停某个 source(例如离开办公室
+时的那台 PC)绝不会导致边框降级或进入 blackout。如果**每一个** source 都
+被禁用(零个已启用 source),边框会保持 `Healthy`(这是用户的主动选择,而
+不是故障),但此时空闲心跳的门控信号(`AnyHealthySource`)同样为
+`false`——因为没有任何仍启用的 source 可以确认为健康,自然也就没有什么可以
+拿来门控一个安心脉冲。
+
+**Sources 子菜单里的每个 source 健康度小图标**:在 HTTP 多源模式下,设置
+菜单 Sources 子菜单(见下文"设置菜单")里的每一个 `sources` 条目,都会在
+每次轮询时被刷新(`MainWindow.UpdateSourcesMenuHealth`),在标签前加上一个
+健康度小图标,并在后面附上"距上次成功过去多久":`✓` 表示可达,`⏱` 表示
+正在超时(这一轮失败了,但还没到去抖动阈值),`✗` 表示已宕机(已去抖动/
+已判定)。被禁用的条目完全不会加任何图标。**本地目录模式没有 `sources`
+列表**,所以这里没有东西可以加图标——那种模式下的健康信号就是边框本身
+(见上文"两种模式下的 source")。
+
+**总开关**:`border_health_enabled`(默认 `true`)——为 `false` 时,边框会
+强制始终渲染为 `Healthy`(朴素外观),与实际的 source 健康度无关,并且会让
+空闲心跳的门控信号回退到它原有的"三盏灯全灭,就这一个条件"触发方式(见上文
+"空闲心跳与边框健康度的耦合")——完全退回到这个功能出现之前的行为。
+
+配置项:`border_health_enabled`、`border_health_debounce_failures`、
+`border_degraded_color`、`border_blackout_color`——完整的默认值/细节见
+[`config.md`](config.md)。
+
+### 托盘限制小结
+
+| 效果 | 浮窗 | 托盘(combined / separate) |
+|------|------|---------------------------|
+| 绿灯确认脉冲 | ✅ | ❌(与 `working_effect: pulse` 同样的先例——迷你灯始终纯色) |
+| 入场脉冲 | ✅(主要体现在绿灯) | ❌(理由同上) |
+| 红灯升级 | ✅ | ✅(只是换一个更亮的"点亮"色,不需要动画) |
+| 空闲心跳 | ✅ | ❌(托盘没有持续重绘循环,见上文) |
 
 ## 呈现方式:浮窗 / 托盘 / 双模式
 
@@ -315,11 +524,24 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 - **Tray Style**——Combined / Separate(单选形式;只有在 Mode 为 Tray 或
   Both 时才有可见效果,但在切换到那两种模式之前也始终可以先设置好——实时
   切换,持久化写回 `config.json`;详见上文"托盘样式:combined / separate"）
+- **Sources**(v2 Phase 2——见 [`architecture-v2.md`](architecture-v2.md)
+  "挂件:多源消费者")——为每一个配置好的 `sources` 条目提供一个可勾选的
+  菜单项,标签取自其 `name`(未命名时回退为 `url`);取消勾选即可暂停轮询
+  该 source(例如离开办公室时的那台 PC),而不必删掉它的配置——被禁用的
+  source 完全不会被轮询(零请求),下一次轮询周期立即生效,并持久化写回
+  `config.json`。列表为空时显示一条禁用态的"No sources configured"占位项。
+  每一项的标签还会在每次轮询时被加上一个 source 健康度小图标 + 距上次成功
+  过去多久(v2 wrap-up Pass C——见上文"挂件边框健康度"):`✓` 可达、`⏱`
+  正在超时、`✗` 已宕机;被禁用的条目不加任何图标
 - **Open config…**——用操作系统默认编辑器打开 `config.json`(如果文件还
   不存在,会先写入完整的带注释模板——见 [`config.md`](config.md)）
 - **Reload config**——重新读取 `config.json` 并立即应用(轮询/闪烁间隔、
   防抖、颜色、停靠角落、过期/丢弃分钟数、模式、托盘样式、working 效果、
-  背景透明度、边框粗细/颜色、灭灯样式),无需重启挂件
+  背景透明度、边框粗细/颜色、灭灯样式、上文"灯效增强"里的 4 个开关:
+  `green_pulse_on_update`、`entry_pulse`、`red_escalate_minutes`、
+  `idle_heartbeat`,以及上文"挂件边框健康度"里的配置项:
+  `border_health_enabled`、`border_health_debounce_failures`、
+  `border_degraded_color`、`border_blackout_color`),无需重启挂件
 - **Quit**
 
 ## 挂件渲染——设计决策

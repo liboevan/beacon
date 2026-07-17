@@ -17,6 +17,29 @@ public sealed class BeaconColors
     public string Off = "#3A3A3A";   // any lamp in its off position (before off_style tinting, if any)
 }
 
+// One entry in the "sources" config list (v2 Phase 1 -- see
+// docs/architecture-v2.md "挂件:多源消费者"). Each source is polled over
+// HTTP as GET {Url}/sessions with "Authorization: Bearer {Token}" -- see
+// HttpSourcePoller.cs. Same-host uses "http://127.0.0.1:<port>"; a remote
+// host uses whatever address your own VPN/LAN setup (e.g. Tailscale)
+// makes that producer reachable at -- reachability itself is out of
+// Beacon's scope.
+//
+// "Name"/"Enabled" are v2 Phase 2 additions (see docs/architecture-v2.md):
+// Name is a short display label for the settings menu's "Sources" submenu
+// (falls back to Url if blank/unset -- see MainWindow's source-label
+// helper); Enabled (default true) lets the user pause polling a specific
+// source -- e.g. the office PC when away -- without deleting its entry.
+// A disabled source is skipped BEFORE any HTTP request is made (see
+// HttpSourcePoller.FetchOneAsync) -- zero requests, not a fast no-op.
+public sealed class SourceConfig
+{
+    public string Name = "";
+    public string Url = "";
+    public string Token = "";
+    public bool Enabled = true;
+}
+
 // All keys optional, defaults cover every field -- a missing or malformed
 // config.json must never crash the widget or block it from starting.
 public sealed class BeaconConfig
@@ -27,6 +50,17 @@ public sealed class BeaconConfig
     public string DockCorner = "top-right"; // top-right | top-left | bottom-right | bottom-left
     public int StaleMinutes = 15;       // sessions with no update in this long stop counting for any lamp
     public int DropMinutes = 20;        // sessions with no update in this long: delete the file
+    // Safety cap for "working" sessions ONLY -- see Staleness.cs. A working
+    // session's natural terminator is the hook's Stop event, not a timeout
+    // (unlike "waiting"/"bg_done", which ARE awaiting-Evan states and should
+    // still clear on the short stale_minutes/drop_minutes above if
+    // abandoned), so a long real task must not go stale/get its file dropped
+    // just because stale_minutes/drop_minutes elapsed with no sub-event. This
+    // is instead the sole cutoff (both "stops counting for the lamp" and
+    // "delete the file") applied to a "working" record: generous by design,
+    // so it only ever catches a truly-dead hook (crashed, no Stop ever
+    // fired). 0 = never (a working session's file is never age-dropped).
+    public int WorkingMaxMinutes = 720;
     public int DoneBlinkSeconds = 6;    // brief amber blink right when a session enters "bg_done"
     public string Mode = "both";        // floating | tray | both -- which surface(s) render
     public string TrayStyle = "combined"; // combined | separate -- one mini 3-lamp tray icon, or 3 independent full-size single-lamp tray icons. Only relevant when mode is tray or both
@@ -37,6 +71,94 @@ public sealed class BeaconConfig
     public string OffStyle = "tinted";  // neutral | tinted -- neutral: off lamp = colors.off; tinted: off lamp = a darkened version of its own lit color (traffic-light-style unlit lens)
     public bool PinAllDesktops = true;  // pin the floating widget so it follows you across every Windows virtual desktop, instead of only showing on the one it was created on. Best-effort (undocumented Windows COM surface) -- see VirtualDesktopPin.cs; a failure here never blocks or crashes the widget, it just stays on its current desktop like before this key existed. Tray icons are unaffected -- they're already cross-desktop.
     public BeaconColors Colors = new();
+
+    // ---- v2 polish lamp effects (see docs/lamp-semantics.md and
+    // LampEffectsState.cs) -- all four are widget-only (no hook change),
+    // config-toggleable, and default to their "on"/sensible value so an
+    // existing config.json (predating these keys) picks up the new
+    // behavior unless the user opts out.
+
+    // Green-pulse: a session that stays "working" but whose record `ts`
+    // advances between polls (a new event landed without changing the lamp
+    // color) briefly pulses the green lamp ~3x, then returns to its steady
+    // state. Floating-widget-only (same precedent as working_effect: the
+    // tray's mini green lamp always renders flat) -- see
+    // LampEffectsState.Update.
+    public bool GreenPulseOnUpdate = true;
+
+    // Entry-pulse: a lamp's committed effect transitioning Off -> lit gets
+    // one brief pulse for consistency. In practice this is only visually
+    // distinct for green (red already blinks and amber already
+    // brief-blinks on entry -- see done_blink_seconds) -- see
+    // MainWindow.TriggerGreenAckPulse.
+    public bool EntryPulse = true;
+
+    // Red-escalation: a "waiting" (red) session left unattended past this
+    // many minutes gets one escalation step (a brighter red -- see
+    // BeaconConfig.Brighten), on both the floating widget and the tray.
+    // 0 = disabled. Based on the WIDGET's own first-seen-red clock per
+    // session, not the record's "ts" -- see LampEffectsState's class
+    // comment for why "ts" doesn't reliably mark entry-to-waiting.
+    public int RedEscalateMinutes = 5;
+
+    // Idle-heartbeat: when every lamp is off (no sessions, or every source
+    // down/disabled), a faint, slow "alive" pulse across all 3 (off-colored)
+    // dots shows the widget itself is running, not frozen/crashed --
+    // clearly fainter/slower than any real lamp effect so it's never
+    // mistaken for activity. Floating-widget-only -- seeded via the tray's
+    // signature-diff redraw model, a continuously-animating tray icon would
+    // need a redraw loop the tray doesn't otherwise have; see
+    // docs/lamp-semantics.md "Idle heartbeat" for that trade-off.
+    public bool IdleHeartbeat = true;
+
+    // ---- Widget border health (v2 wrap-up Pass C -- see
+    // docs/lamp-semantics.md "Widget border health") ----
+    //
+    // The housing border (the whole-widget FRAME, not the lamps) is an
+    // aggregate reachability channel, orthogonal to the 3 lamps: a down
+    // source could otherwise hide a genuinely red/waiting session behind a
+    // calm "all lamps off" -- see BorderHealthState.cs and
+    // MainWindow.ApplyBorderHealth. Master opt-out below restores the exact
+    // pre-existing (plain, always-Healthy-looking) border and heartbeat
+    // behavior.
+
+    // Master on/off for the whole feature. false = the border always
+    // renders the plain configured look (border_thickness/border_color)
+    // regardless of source health, and the idle-heartbeat gate falls back
+    // to its pre-existing "all lamps off" trigger, ungated by source
+    // health -- i.e. exactly this widget's behavior before this feature
+    // existed.
+    public bool BorderHealthEnabled = true;
+
+    // Consecutive failed polls required before a source is DECLARED down
+    // (debounced -- see BorderHealthState's class comment for the full "no
+    // flapping" contract). Recovery is always immediate (a single
+    // successful poll clears it), regardless of this value. Clamped to >=1
+    // at read time (see BorderHealthState.Update).
+    public int BorderHealthDebounceFailures = 3;
+
+    // Border color while >=1 enabled source is down but >=1 is still up
+    // (BorderTreatment.Degraded) -- a slow pulse between border_color and
+    // this hex. Deliberately a neutral slate-blue, never a red/amber hue,
+    // so it can never be mistaken for the red (waiting) or amber (bg_done)
+    // lamp -- see docs/lamp-semantics.md "Widget border health".
+    public string BorderDegradedColor = "#5B7A99";
+
+    // Border color while EVERY enabled source is down
+    // (BorderTreatment.Blackout) -- a faster pulse between a near-black
+    // neutral tone and this hex. Deliberately a light neutral grey/silver,
+    // never a red/amber hue, for the same reason as border_degraded_color
+    // above -- this is an attention state, not a lamp color.
+    public string BorderBlackoutColor = "#C9CDD3";
+
+    // v2 Phase 1 (see docs/architecture-v2.md): list of HTTP sources to poll
+    // instead of reading the local sessions directory. Empty (the default,
+    // and the only option before this key existed) means: local-dir mode,
+    // completely unchanged from v1 -- see MainWindow.PollAsync. Non-empty
+    // means: poll every source's GET /sessions instead, merge by host+sid
+    // (HttpSourcePoller.Merge), and tag the context label by host/source
+    // (LampReducer's tagHostSource).
+    public List<SourceConfig> Sources = new();
 
     // Floating widget's last dragged position (screen coordinates), persisted
     // to config.json on drag-end. Null on first run / before the widget has
@@ -69,6 +191,29 @@ public sealed class BeaconConfig
             var r = (byte)Math.Clamp(c.R * factor, 0, 255);
             var g = (byte)Math.Clamp(c.G * factor, 0, 255);
             var b = (byte)Math.Clamp(c.B * factor, 0, 255);
+            return $"#{c.A:X2}{r:X2}{g:X2}{b:X2}";
+        }
+        catch
+        {
+            return hex;
+        }
+    }
+
+    // Red-escalation's "brighter" step (see red_escalate_minutes above):
+    // the inverse of Darken -- scales a lit lamp color's RGB UP toward
+    // white by `factor`, rather than down toward black. Used only for the
+    // escalated "on" phase of an already-blinking red lamp (the "off" phase
+    // is untouched) -- see MainWindow.SetDot and TrayIcon's red-escalation
+    // call sites. Same "never crash the widget over a malformed color"
+    // contract as Darken: an unparseable hex is returned unchanged.
+    public static string Brighten(string hex, double factor = 0.35)
+    {
+        try
+        {
+            var c = (Color)ColorConverter.ConvertFromString(hex)!;
+            var r = (byte)Math.Clamp(c.R + (255 - c.R) * factor, 0, 255);
+            var g = (byte)Math.Clamp(c.G + (255 - c.G) * factor, 0, 255);
+            var b = (byte)Math.Clamp(c.B + (255 - c.B) * factor, 0, 255);
             return $"#{c.A:X2}{r:X2}{g:X2}{b:X2}";
         }
         catch
@@ -112,6 +257,60 @@ public sealed class BeaconConfig
     ""working_effect"": ""solid | pulse"",
     ""toast"": ""red | all | off""
   },
+
+  // ---- Lamp effects (v2 polish -- see docs/lamp-semantics.md) ----
+
+  // Green-pulse: pulse the green lamp ~3x when a session stays ""working""
+  // but its record advances (a new event landed without changing the lamp
+  // color), then settle back. Floating widget only.
+  ""green_pulse_on_update"": true,
+
+  // Entry-pulse: one brief pulse when a lamp first turns on (off -> lit).
+  // Mainly visible on green -- red/amber already have their own on-entry
+  // blink.
+  ""entry_pulse"": true,
+
+  // Minutes a session can stay ""waiting"" (red) before its blink escalates
+  // one step (brighter). 0 = disabled.
+  ""red_escalate_minutes"": 5,
+
+  // Faint, slow ""alive"" pulse across all 3 dots when every lamp is off, so
+  // you can tell the widget itself is running vs frozen/crashed. Floating
+  // widget only. Only plays when >=1 enabled source is actually healthy AND
+  // no session is active -- see border_health_enabled below: a
+  // fully-unreachable widget never gets this reassuring ""all calm"" pulse.
+  ""idle_heartbeat"": true,
+
+  // ---- Widget border health (v2 wrap-up Pass C) ----
+  //
+  // The housing BORDER (the whole-widget frame, not the lamps) is a
+  // separate, aggregate reachability channel: healthy = the plain
+  // border_color above, degraded = >=1 enabled source down but >=1 still
+  // up (a slow neutral-tone pulse), blackout = every enabled source down
+  // (a faster neutral-tone pulse, an attention state). Deliberately never
+  // reuses the red/amber lamp hues, so it can never be confused with a
+  // red (waiting) or amber (bg_done) lamp. In local-dir mode (no `sources`
+  // configured) a local sessions-directory read failure is treated as the
+  // single implicit source going down.
+
+  // Master on/off for the whole border-health feature. false = the border
+  // always shows the plain look above regardless of source health, and
+  // idle_heartbeat falls back to its old ""all lamps off"" trigger, ungated
+  // by source health -- a full opt-out to the pre-this-feature behavior.
+  ""border_health_enabled"": true,
+
+  // Consecutive failed polls required before a source is DECLARED down
+  // (debounced, so one blip never flips the border). Recovery is always
+  // immediate on the very next successful poll, regardless of this value.
+  ""border_health_debounce_failures"": 3,
+
+  // Border color while degraded (>=1 enabled source down, >=1 still up) --
+  // pulses between border_color and this hex.
+  ""border_degraded_color"": ""#5B7A99"",
+
+  // Border color while every enabled source is down (blackout) -- pulses
+  // between a near-black tone and this hex.
+  ""border_blackout_color"": ""#C9CDD3"",
 
   // ---- Display / window ----
 
@@ -191,17 +390,48 @@ public sealed class BeaconConfig
   ""done_blink_seconds"": 6,
 
   // Minutes with no update before a session stops counting toward any lamp.
+  // Does NOT apply to a ""working"" session -- see working_max_minutes below,
+  // its own separate (and much more generous) cutoff.
   ""stale_minutes"": 15,
 
-  // Minutes with no update before a session's file is deleted.
+  // Minutes with no update before a session's file is deleted. Does NOT
+  // apply to a ""working"" session -- see working_max_minutes below.
   ""drop_minutes"": 20,
+
+  // Safety cap for ""working"" sessions ONLY: a working session's natural
+  // terminator is the hook's Stop event, not a timeout, so it ignores
+  // stale_minutes/drop_minutes above entirely and instead stops counting
+  // toward the lamp / gets its file dropped only after THIS many minutes
+  // with no update -- generous by design, so a long real task stays green
+  // and only a truly-dead hook (crashed, no Stop ever fired) eventually
+  // clears. 0 = never (a working session's file is never age-dropped).
+  ""working_max_minutes"": 720,
 
   // ---- Toast ----
 
   // Windows toast gating -- read by the hook, not the widget: red = toast
   // only on red/""waiting"", all = toast on every state change, off = never
   // toast.
-  ""toast"": ""red""
+  ""toast"": ""red"",
+
+  // ---- Multi-source (v2 -- see docs/architecture-v2.md) ----
+
+  // List of { ""name"", ""url"", ""token"", ""enabled"" } HTTP sources to poll
+  // (GET {url}/sessions, ""Authorization: Bearer <token>""), instead of
+  // reading the local sessions directory directly. Empty (default) =
+  // local-dir mode, unchanged from v1. Non-empty = poll every ENABLED
+  // source concurrently (each with its own short timeout), merge sessions
+  // by host+sid across all of them, and tag the context label by
+  // host/source. ""name"" is a short label shown in the settings menu's
+  // Sources submenu (falls back to the url if omitted). ""enabled"" (default
+  // true) lets you pause a source -- e.g. the office PC when away -- from
+  // that same submenu without deleting its entry; a disabled source is
+  // never polled at all (zero requests). A source that fails/times out
+  // this tick contributes zero sessions this tick (never stale data shown
+  // as live) without affecting any other source. Example (beacon-serve
+  // running on this same machine):
+  // ""sources"": [ { ""name"": ""this-pc"", ""url"": ""http://127.0.0.1:7691"", ""token"": ""<paste the token beacon-serve printed>"", ""enabled"": true } ]
+  ""sources"": []
 
   // ---- Window position (auto-managed, not for hand-editing) ----
   //
@@ -269,6 +499,7 @@ public sealed class BeaconConfig
             if (root.TryGetProperty("dock_corner", out v) && v.ValueKind == JsonValueKind.String) cfg.DockCorner = v.GetString() ?? cfg.DockCorner;
             if (root.TryGetProperty("stale_minutes", out v) && v.TryGetInt32(out iv)) cfg.StaleMinutes = iv;
             if (root.TryGetProperty("drop_minutes", out v) && v.TryGetInt32(out iv)) cfg.DropMinutes = iv;
+            if (root.TryGetProperty("working_max_minutes", out v) && v.TryGetInt32(out iv)) cfg.WorkingMaxMinutes = iv;
             if (root.TryGetProperty("done_blink_seconds", out v) && v.TryGetInt32(out iv)) cfg.DoneBlinkSeconds = iv;
             if (root.TryGetProperty("mode", out v) && v.ValueKind == JsonValueKind.String) cfg.Mode = v.GetString() ?? cfg.Mode;
             if (root.TryGetProperty("tray_style", out v) && v.ValueKind == JsonValueKind.String) cfg.TrayStyle = v.GetString() ?? cfg.TrayStyle;
@@ -290,6 +521,14 @@ public sealed class BeaconConfig
             if (root.TryGetProperty("pin_all_desktops", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)) cfg.PinAllDesktops = v.GetBoolean();
             if (root.TryGetProperty("window_x", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dx)) cfg.WindowX = dx;
             if (root.TryGetProperty("window_y", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dy)) cfg.WindowY = dy;
+            if (root.TryGetProperty("green_pulse_on_update", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)) cfg.GreenPulseOnUpdate = v.GetBoolean();
+            if (root.TryGetProperty("entry_pulse", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)) cfg.EntryPulse = v.GetBoolean();
+            if (root.TryGetProperty("red_escalate_minutes", out v) && v.TryGetInt32(out iv)) cfg.RedEscalateMinutes = iv;
+            if (root.TryGetProperty("idle_heartbeat", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)) cfg.IdleHeartbeat = v.GetBoolean();
+            if (root.TryGetProperty("border_health_enabled", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)) cfg.BorderHealthEnabled = v.GetBoolean();
+            if (root.TryGetProperty("border_health_debounce_failures", out v) && v.TryGetInt32(out iv)) cfg.BorderHealthDebounceFailures = iv;
+            if (root.TryGetProperty("border_degraded_color", out v) && v.ValueKind == JsonValueKind.String) cfg.BorderDegradedColor = v.GetString() ?? cfg.BorderDegradedColor;
+            if (root.TryGetProperty("border_blackout_color", out v) && v.ValueKind == JsonValueKind.String) cfg.BorderBlackoutColor = v.GetString() ?? cfg.BorderBlackoutColor;
 
             if (root.TryGetProperty("colors", out var colorsEl) && colorsEl.ValueKind == JsonValueKind.Object)
             {
@@ -297,6 +536,36 @@ public sealed class BeaconConfig
                 if (colorsEl.TryGetProperty("amber", out c) && c.ValueKind == JsonValueKind.String) cfg.Colors.Amber = c.GetString()!;
                 if (colorsEl.TryGetProperty("green", out c) && c.ValueKind == JsonValueKind.String) cfg.Colors.Green = c.GetString()!;
                 if (colorsEl.TryGetProperty("off", out c) && c.ValueKind == JsonValueKind.String) cfg.Colors.Off = c.GetString()!;
+            }
+
+            // "sources": array of { "name": ..., "url": ..., "token": ...,
+            // "enabled": ... }. Any entry that isn't an object, or is
+            // missing/has a non-string "url"/"token", is skipped rather than
+            // aborting the whole parse -- same "never let a malformed key
+            // crash the widget" contract as everything else in this loader.
+            // A missing/empty "url" makes that entry useless (HttpSourcePoller
+            // can't build a request without one), so entries with no url are
+            // dropped entirely. "name" defaults to "" (callers fall back to
+            // Url for display -- see MainWindow); "enabled" (v2 Phase 2)
+            // defaults to true when absent, so an existing config.json
+            // written before this key existed still polls every source
+            // exactly as it did before.
+            if (root.TryGetProperty("sources", out var sourcesEl) && sourcesEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in sourcesEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    string? url = null;
+                    string token = "";
+                    string name = "";
+                    var enabled = true;
+                    if (item.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String) url = u.GetString();
+                    if (item.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String) token = t.GetString() ?? "";
+                    if (item.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String) name = n.GetString() ?? "";
+                    if (item.TryGetProperty("enabled", out var e) && (e.ValueKind == JsonValueKind.True || e.ValueKind == JsonValueKind.False)) enabled = e.GetBoolean();
+                    if (string.IsNullOrWhiteSpace(url)) continue;
+                    cfg.Sources.Add(new SourceConfig { Name = name, Url = url!, Token = token, Enabled = enabled });
+                }
             }
         }
         catch
@@ -329,6 +598,29 @@ public sealed class BeaconConfig
         // toward 0 (a bad value shouldn't silently look like "no border").
         if (cfg.BorderThickness < 0 || double.IsNaN(cfg.BorderThickness) || double.IsInfinity(cfg.BorderThickness))
             cfg.BorderThickness = 2.0;
+
+        // red_escalate_minutes: 0 means "disabled" by design (see the field's
+        // own comment) -- a negative value has no sane meaning here, so it's
+        // folded into "disabled" too rather than left to produce a nonsense
+        // (always-already-elapsed) threshold.
+        if (cfg.RedEscalateMinutes < 0) cfg.RedEscalateMinutes = 0;
+
+        // working_max_minutes: 0 already has a defined meaning ("never" --
+        // see the field's own comment), unlike red_escalate_minutes' 0 =
+        // disabled; a negative value has no sane meaning for either reading,
+        // so (unlike red_escalate_minutes) it falls back to this field's own
+        // default rather than being folded into 0's "never" behavior -- a
+        // typo'd negative shouldn't silently turn into the most permissive
+        // (never-expire) setting.
+        if (cfg.WorkingMaxMinutes < 0) cfg.WorkingMaxMinutes = 720;
+
+        // border_health_debounce_failures: must be a positive count of
+        // polls -- 0/negative has no sane "consecutive failures" meaning,
+        // so it falls back to the field's own default (BorderHealthState
+        // also defensively clamps to >=1 at read time, so this is a
+        // belt-and-suspenders guard, same pattern as the other int keys
+        // above).
+        if (cfg.BorderHealthDebounceFailures < 1) cfg.BorderHealthDebounceFailures = 3;
 
         return cfg;
     }
@@ -397,6 +689,34 @@ public sealed class BeaconConfig
     // settings menu's Tray Style submenu (Combined / Separate).
     public static void SaveTrayStyle(string trayStyle) =>
         MutateConfigFile(obj => obj["tray_style"] = trayStyle);
+
+    // Persists one "sources" entry's "enabled" flag back to config.json
+    // (v2 Phase 2 -- see docs/architecture-v2.md), same
+    // preserve-everything-else read-modify-write contract as SaveMode.
+    // Matched by "url" rather than "name": url is the one field
+    // HttpSourcePoller actually requires to be non-empty (Load() drops any
+    // entry without one), so it's the more reliable join key -- "name" is
+    // only a display label and isn't guaranteed unique or even present.
+    // A "sources" array that's missing, malformed, or has no entry with a
+    // matching url is a silent no-op here (nothing to toggle) -- same
+    // "never crash the widget over a config write" contract as the rest of
+    // this class; MutateConfigFile's own try/catch is the outermost net.
+    public static void SaveSourceEnabled(string url, bool enabled) =>
+        MutateConfigFile(obj =>
+        {
+            if (obj["sources"] is not JsonArray arr) return;
+            foreach (var item in arr)
+            {
+                if (item is not JsonObject srcObj) continue;
+                if (!srcObj.TryGetPropertyValue("url", out var u)) continue;
+                string? itemUrl;
+                try { itemUrl = u?.GetValue<string>(); } catch { continue; }
+                if (string.Equals(itemUrl, url, StringComparison.Ordinal))
+                {
+                    srcObj["enabled"] = enabled;
+                }
+            }
+        });
 
     // Persists the floating widget's dragged position ("window_x"/"window_y")
     // back to config.json, same preserve-everything-else contract as

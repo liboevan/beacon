@@ -7,27 +7,33 @@
   yourself, deliberately, when Claude Code runs NATIVELY on Windows and you
   want Beacon's per-session status hook wired up.
 
-  MERGES Beacon's UserPromptSubmit / Notification / Stop hook binding into
-  %USERPROFILE%\.claude\settings.json -- mirrors hook/install.sh's merge
-  behavior exactly (same guarantees: never clobbers the event, preserves any
-  other hook already bound there, idempotent, backs up first), but targets
-  Windows' own settings.json and binds ..\hook\beacon-hook.ps1 instead of
-  hook/beacon-hook.sh.
+  MERGES Beacon's UserPromptSubmit / Notification / Stop / SubagentStart /
+  SubagentStop / PreToolUse / PostToolUse hook binding into
+  %USERPROFILE%\.claude\settings.json -- mirrors adapters/claude/install.sh's
+  merge behavior exactly (same guarantees: never clobbers the event,
+  preserves any other hook already bound there, idempotent, backs up first),
+  but targets Windows' own settings.json and binds
+  ..\adapters\claude\hook.ps1 instead of adapters\claude\hook.sh. All 7
+  events are the same set adapters/claude/hook.ps1 itself handles -- the
+  last two (PreToolUse/PostToolUse) are the v2 wrap-up Pass B keep-alive
+  (see hook.ps1's $opMap "touch" mapping and adapters/claude/README.md
+  "Keep-alive"); this installer used to bind only the first 3, which left a
+  native-Windows Claude install without the keep-alive fix that
+  adapters/claude/install.sh already covers via its own --dev bind.
 
   What it does:
     1. Creates %USERPROFILE%\.claude (and, if missing, treats settings.json
        as empty) so a first-ever run has somewhere to write to.
     2. Backs up settings.json to settings.json.beacon-backup-<ts> -- only if
        the file already existed.
-    3. For each of UserPromptSubmit / Notification / Stop: APPENDS a new
-       hook-group command
+    3. For each of the 7 events above: APPENDS a new hook-group command
          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<...\hook\beacon-hook.ps1>"
        UNLESS a command referencing that script's path is already bound on
        that event (idempotent -- no duplicate entries). Every pre-existing
        hook group/command, and every other settings.json key, is left
        completely untouched.
     4. Warns (does not touch) if any other existing (non-Beacon) hook
-       binding is found on any of those three events.
+       binding is found on any of those 7 events.
 
 .NOTES
   Run manually with:
@@ -59,10 +65,10 @@ if (-not (Test-BeaconHookPrereqs)) { exit 1 }
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
-$HookPs1 = Join-Path $RepoRoot "hook\beacon-hook.ps1"
+$HookPs1 = Join-Path $RepoRoot "adapters\claude\hook.ps1"
 
 if (-not (Test-Path $HookPs1)) {
-    Write-Error "beacon-hook.ps1 not found at $HookPs1"
+    Write-Error "adapters\claude\hook.ps1 not found at $HookPs1"
     exit 1
 }
 
@@ -96,7 +102,7 @@ $hooksHash = if ($cfg.ContainsKey("hooks")) { ConvertTo-BeaconHashtable $cfg["ho
 
 $warned = @()
 
-foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop")) {
+foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse")) {
     $groups = @()
     if ($hooksHash.ContainsKey($eventName) -and $hooksHash[$eventName]) {
         $groups = @($hooksHash[$eventName])

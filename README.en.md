@@ -30,6 +30,10 @@ cd /path/to/beacon
 
 # 3. Run the widget
 & "C:\path\to\beacon\windows\beacon-widget\publish\beacon-widget.exe"
+
+# 3b. (optional) install it properly instead -- copies the exe to a stable
+#     per-user location, creates Start Menu + startup shortcuts:
+& "C:\path\to\beacon\windows\beacon-widget\publish\beacon-widget.exe" --install
 ```
 
 Beacon works whether Claude Code runs in WSL or natively on Windows; the
@@ -41,10 +45,13 @@ topologies, prerequisites, uninstall, and manual testing:
 
 | Doc | Covers |
 |-----|--------|
-| [`docs/lamp-semantics.en.md`](docs/lamp-semantics.en.md) | Canonical spec — the 3-lamp model, the hook's per-session state machine, widget rendering (surfaces, tray style, opacity, border, off-lamp style, virtual-desktop pin), worked examples |
+| [`docs/lamp-semantics.en.md`](docs/lamp-semantics.en.md) | Canonical spec — the 3-lamp model, the hook's per-session state machine, widget rendering (surfaces, tray style, opacity, border, off-lamp style, virtual-desktop pin), lamp effects (green-pulse / entry-pulse / red-escalation / idle-heartbeat), widget border health (source reachability, degraded/blackout, idle-heartbeat coupling), worked examples |
 | [`docs/config.en.md`](docs/config.en.md) | Full `config.json` key reference (JSONC support, first-run template, window position) |
 | [`docs/install.en.md`](docs/install.en.md) | Two host topologies, prerequisites, install/uninstall (manual + installer) for both, widget build, manual testing, repo layout |
-| [`docs/event-schema.en.md`](docs/event-schema.en.md) | The per-session JSON contract, the 5 Claude Code hook events consumed, toasts, hook variant parity (bash vs. PowerShell) |
+| [`docs/event-schema.en.md`](docs/event-schema.en.md) | The per-session JSON contract, the 7 Claude Code hook events consumed, toasts, hook variant parity (bash vs. PowerShell) |
+| [`docs/architecture-v2.en.md`](docs/architecture-v2.en.md) | **v2 — the next-version architecture for multiple hosts and agent tools. Phase 1 (`beacon-serve` + adapter local writes + widget multi-`sources`) and Phase 2 (`beacon-serve` binds `0.0.0.0` + widget concurrent polling/timeout degrade/per-source enable-disable, including the 2026-07 wrap-up's `adapters/` layering + split installers) are both implemented, on the `v2-wrapup` branch, not yet merged/shipped; no more "Phase N" numbering going forward — just an open-ended future-candidates list.** adapter + `beacon-serve` + multi-source widget, protocol extension (`source`/`host`), reachability, phase progress |
+| [`docs/serve.en.md`](docs/serve.en.md) | **v2 Phase 1/2 (implemented, `v2-wrapup` branch).** `beacon-serve` — read-only HTTP service reference: endpoint, auth, binding (the installed service defaults to `0.0.0.0`), CLI/env vars, wiring into the widget's `sources` |
+| [`docs/deploy-runbook.en.md`](docs/deploy-runbook.en.md) | **2026-07 wrap-up.** Deploy runbook for a zero-prior-context AI agent — decision tree, exact deploy command sequence, self-verify checklist, per-topology reachability prompts |
 
 ## Design decisions (summary)
 
@@ -62,4 +69,9 @@ topologies, prerequisites, uninstall, and manual testing:
 - **Manual-first install.** Paste-in `settings.json` blocks are the primary
   path; merge-installer scripts are an optional convenience, never silent.
   See [`docs/install.en.md`](docs/install.en.md).
+- **Widget self-install (`--install`/`--uninstall`).** One-shot copy to a
+  stable per-user location, config template written, Start Menu + startup
+  shortcuts created — never requires elevation, never touches the
+  firewall/network. See [`docs/install.en.md`](docs/install.en.md) "Widget
+  self-install".
 </content>

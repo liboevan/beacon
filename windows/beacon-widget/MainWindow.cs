@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -19,9 +20,9 @@ namespace Beacon;
 // widens. See docs/lamp-semantics.md "Effects (the widget's side)".
 //
 // Also doubles as the tray-icon host and the owner of the shared
-// right-click settings menu (Mode / Tray Style / Open config / Reload
-// config / Quit) -- see "mode"/"tray_style" in BeaconConfig and
-// TrayIcon.cs.
+// right-click settings menu (Mode / Tray Style / Sources / Open config /
+// Reload config / Quit) -- see "mode"/"tray_style"/"sources" in
+// BeaconConfig and TrayIcon.cs.
 //
 // "background_opacity" in BeaconConfig controls only the housing Border's
 // own Background alpha (0 = fully transparent backplate, 1 = opaque) -- the
@@ -49,6 +50,11 @@ public sealed class MainWindow : Window
     private readonly ContextMenu _menu;
     private (MenuItem Item, string Mode)[] _modeItems = Array.Empty<(MenuItem, string)>();
     private (MenuItem Item, string Style)[] _trayStyleItems = Array.Empty<(MenuItem, string)>();
+    // "Sources" submenu (v2 Phase 2): one checkable item per configured
+    // `sources` entry, rebuilt whenever the source LIST itself changes
+    // (startup, and ReloadConfig -- see RefreshSourcesMenu) since, unlike
+    // Mode/Tray Style, the number of items here isn't fixed.
+    private MenuItem _sourcesMenu = new() { Header = "Sources" };
     private TrayIcon? _tray;
 
     // Green "pulse" (slow breathing fade) -- see working_effect in
@@ -65,6 +71,57 @@ public sealed class MainWindow : Window
         EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
     };
     private bool _workingPulsing;
+
+    // v2 polish lamp effects (see docs/lamp-semantics.md and
+    // LampEffectsState.cs): per-session history (green-pulse ts-delta,
+    // red-escalation clock) lives in this one instance for the widget's
+    // whole lifetime -- it's deliberately NOT recreated per poll.
+    private readonly LampEffectsState _effects = new();
+
+    // Whether the currently-lit red lamp has crossed red_escalate_minutes
+    // -- refreshed once per poll tick (PollAsync), consumed by Render()'s
+    // SetDot call and by the tray (TrayIcon.UpdateState).
+    private bool _redEscalated;
+
+    // Green "ack pulse" -- the shared brief (~3x) pulse animation behind
+    // BOTH green-pulse (a working session's ts advanced without changing
+    // the lamp color) and entry-pulse (green just turned on). While this is
+    // playing, ApplyWorkingEffect() steps aside so the two animations never
+    // fight over the green dot's Opacity -- see TriggerGreenAckPulse.
+    private bool _greenAckPulsing;
+
+    // Idle-heartbeat -- see ApplyIdleHeartbeat(). Tracks whether the
+    // faint/slow breathing animation is currently applied to all 3 dots, so
+    // it's only started/stopped on an actual transition, not re-applied
+    // every render tick.
+    private bool _idleHeartbeatActive;
+
+    // Widget border health (v2 wrap-up Pass C -- see
+    // docs/lamp-semantics.md "Widget border health" and
+    // BorderHealthState.cs): one instance lives for the widget's whole
+    // lifetime, same "accumulates history across polls" shape as _effects
+    // above. _borderTreatment/_anyHealthySource are refreshed once per poll
+    // tick (PollAsync) and consumed by Render() (ApplyBorderHealth) and
+    // ApplyIdleHeartbeat() respectively.
+    private readonly BorderHealthState _borderHealth = new();
+    private BorderTreatment _borderTreatment = BorderTreatment.Healthy;
+    private bool _anyHealthySource = true;
+    // The COMMITTED (currently-applied) border treatment -- only
+    // (re)applied on an actual transition, not every render tick, same
+    // "start/stop, don't restart" contract as _idleHeartbeatActive above.
+    private BorderTreatment _committedBorderTreatment = BorderTreatment.Healthy;
+    // Persistent, animatable brush wired into _housing.BorderBrush once (in
+    // the constructor) and never replaced -- ApplyBorder()/ApplyBorderHealth()
+    // both mutate/animate THIS instance's Color rather than assigning a new
+    // Brush, so a border-health color pulse (BeginAnimation) and a plain
+    // config-driven color (direct Color set) never fight over two different
+    // Brush objects.
+    private readonly SolidColorBrush _borderBrush = new(DefaultBorderBrush.Color);
+    // "Sources" submenu health glyphs (v2 wrap-up Pass C): url -> its
+    // MenuItem, rebuilt whenever RefreshSourcesMenu() rebuilds the submenu
+    // itself, so UpdateSourcesMenuHealth() can update headers in place on
+    // every poll tick without re-touching IsChecked/click handlers.
+    private readonly Dictionary<string, MenuItem> _sourceMenuItemsByUrl = new();
 
     public MainWindow()
     {
@@ -157,7 +214,7 @@ public sealed class MainWindow : Window
         _greenDeb = new Debouncer<LampEffect>(LampEffect.Off, hold);
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(250, _cfg.PollIntervalMs)) };
-        _pollTimer.Tick += (_, _) => Poll();
+        _pollTimer.Tick += async (_, _) => await PollAsync();
 
         _blinkTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(150, _cfg.BlinkIntervalMs)) };
         _blinkTimer.Tick += (_, _) => { _blinkPhaseOn = !_blinkPhaseOn; Render(); };
@@ -173,7 +230,7 @@ public sealed class MainWindow : Window
         {
             PositionWindow();
             ApplyMode();
-            Poll();
+            _ = PollAsync(); // fire-and-forget: PollAsync never throws (see its own contract)
             _pollTimer.Start();
             _blinkTimer.Start();
 
@@ -270,10 +327,26 @@ public sealed class MainWindow : Window
     // of 0 simply draws nothing).
     private static readonly SolidColorBrush DefaultBorderBrush = new(Color.FromRgb(0x33, 0x38, 0x3F));
 
+    // Applies the plain, configured border look: static color
+    // (border_color), no animation. Called at startup and on every config
+    // reload, AND used by ApplyBorderHealth() to restore the "Healthy"
+    // treatment -- so it always wins over any in-progress border-health
+    // pulse (an explicit reload/Healthy transition stops the animation
+    // first, then sets the static color on the SAME brush instance -- see
+    // _borderBrush's own field comment for why it's one persistent
+    // instance rather than a fresh Brush per call).
     private void ApplyBorder()
     {
         _housing.BorderThickness = new Thickness(Math.Max(0, _cfg.BorderThickness));
-        _housing.BorderBrush = ParseBrushOrDefault(_cfg.BorderColor, DefaultBorderBrush);
+        _housing.BorderBrush = _borderBrush; // idempotent -- always the same instance
+        _borderBrush.BeginAnimation(SolidColorBrush.ColorProperty, null); // stop any border-health pulse -- config always wins on an explicit call
+        _borderBrush.Color = ParseColorOrDefault(_cfg.BorderColor, DefaultBorderBrush.Color);
+        // A config reload can happen while a non-Healthy treatment is
+        // showing; resetting this here means the very next poll's
+        // ApplyBorderHealth call sees a genuine transition (rather than
+        // "unchanged, skip") and correctly restarts the pulse if the
+        // underlying health hasn't actually changed.
+        _committedBorderTreatment = BorderTreatment.Healthy;
     }
 
     // Shared best-effort hex->Brush conversion with a caller-supplied
@@ -291,6 +364,80 @@ public sealed class MainWindow : Window
             return fallback;
         }
     }
+
+    // Same best-effort contract as ParseBrushOrDefault, but returns a raw
+    // Color (not a Brush) -- ApplyBorderHealth()'s ColorAnimation endpoints
+    // need Color values, not Brush instances.
+    private static Color ParseColorOrDefault(string hex, Color fallback)
+    {
+        try
+        {
+            return (Color)ColorConverter.ConvertFromString(hex)!;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    // Widget border health (v2 wrap-up Pass C -- see
+    // docs/lamp-semantics.md "Widget border health"): the housing border is
+    // an aggregate reachability channel, ORTHOGONAL to the 3 lamps --
+    // healthy renders the plain configured look (ApplyBorder(), unchanged
+    // from before this feature existed), degraded/blackout pulse the
+    // border's color between two NEUTRAL tones (never red/amber, so this
+    // can never be confused with a red/waiting or amber/bg_done lamp -- see
+    // BeaconConfig.BorderDegradedColor/BorderBlackoutColor). Only
+    // (re)applied on an actual treatment transition (mirrors
+    // ApplyIdleHeartbeat's own "start/stop, don't restart" pattern) so a
+    // steady-state animation is never interrupted/restarted every poll
+    // tick.
+    private static readonly TimeSpan DegradedPulsePeriod = TimeSpan.FromSeconds(1.6);
+    private static readonly TimeSpan BlackoutPulsePeriod = TimeSpan.FromSeconds(0.8);
+    private static readonly Color BlackoutBaseColor = Color.FromRgb(0x20, 0x22, 0x26);
+
+    private void ApplyBorderHealth(BorderTreatment treatment)
+    {
+        if (treatment == _committedBorderTreatment) return;
+        _committedBorderTreatment = treatment;
+
+        switch (treatment)
+        {
+            case BorderTreatment.Healthy:
+                ApplyBorder(); // restores the static configured color + stops any pulse (also resets _committedBorderTreatment, harmlessly re-setting the value just assigned above)
+                break;
+
+            case BorderTreatment.Degraded:
+            {
+                var baseColor = ParseColorOrDefault(_cfg.BorderColor, DefaultBorderBrush.Color);
+                var degradedColor = ParseColorOrDefault(_cfg.BorderDegradedColor, DefaultDegradedColor);
+                var anim = new ColorAnimation(baseColor, degradedColor, DegradedPulsePeriod)
+                {
+                    AutoReverse = true,
+                    RepeatBehavior = RepeatBehavior.Forever,
+                    EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+                };
+                _borderBrush.BeginAnimation(SolidColorBrush.ColorProperty, anim);
+                break;
+            }
+
+            case BorderTreatment.Blackout:
+            {
+                var blackoutColor = ParseColorOrDefault(_cfg.BorderBlackoutColor, DefaultBlackoutColor);
+                var anim = new ColorAnimation(BlackoutBaseColor, blackoutColor, BlackoutPulsePeriod)
+                {
+                    AutoReverse = true,
+                    RepeatBehavior = RepeatBehavior.Forever,
+                    EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+                };
+                _borderBrush.BeginAnimation(SolidColorBrush.ColorProperty, anim);
+                break;
+            }
+        }
+    }
+
+    private static readonly Color DefaultDegradedColor = Color.FromRgb(0x5B, 0x7A, 0x99);
+    private static readonly Color DefaultBlackoutColor = Color.FromRgb(0xC9, 0xCD, 0xD3);
 
     // Subtle bezel ring around every lamp -- part of the opaque-mode
     // off-lamp/housing contrast fix (see HousingColor above and
@@ -468,6 +615,13 @@ public sealed class MainWindow : Window
         trayStyleMenu.Items.Add(combinedItem);
         trayStyleMenu.Items.Add(separateItem);
 
+        // "Sources" submenu (v2 Phase 2 -- see docs/architecture-v2.md
+        // "挂件:多源消费者"): built here once, then rebuilt in place (same
+        // MenuItem instance, Items cleared/repopulated) whenever the source
+        // list itself changes -- see RefreshSourcesMenu().
+        _sourcesMenu = new MenuItem { Header = "Sources" };
+        RefreshSourcesMenu();
+
         var openConfigItem = new MenuItem { Header = "Open config…" };
         openConfigItem.Click += (_, _) => OpenConfig();
 
@@ -489,6 +643,7 @@ public sealed class MainWindow : Window
 
         menu.Items.Add(modeMenu);
         menu.Items.Add(trayStyleMenu);
+        menu.Items.Add(_sourcesMenu);
         menu.Items.Add(openConfigItem);
         menu.Items.Add(reloadConfigItem);
         menu.Items.Add(new Separator());
@@ -549,6 +704,97 @@ public sealed class MainWindow : Window
         ApplyMode();
     }
 
+    // Rebuilds the "Sources" submenu's items from scratch against the
+    // CURRENT _cfg.Sources list (called at startup and from ReloadConfig,
+    // since -- unlike Mode/Tray Style -- the number of sources isn't fixed,
+    // so a config reload can add/remove entries the menu must reflect, not
+    // just flip a fixed set of checkmarks). Each item's label is the
+    // source's "name" (falling back to its "url" if name is blank -- see
+    // SourceLabel), checkable, checked = currently enabled. A click toggles
+    // Enabled in place on the SAME SourceConfig instance _cfg.Sources
+    // holds -- so the very next poll tick already honors it (see
+    // PollAsync/HttpSourcePoller) -- persists it via
+    // BeaconConfig.SaveSourceEnabled, and fires an immediate poll for
+    // faster visual feedback (same fire-and-forget contract as
+    // ReloadConfig's own trailing poll).
+    private void RefreshSourcesMenu()
+    {
+        _sourcesMenu.Items.Clear();
+        _sourceMenuItemsByUrl.Clear();
+
+        if (_cfg.Sources.Count == 0)
+        {
+            _sourcesMenu.Items.Add(new MenuItem { Header = "No sources configured", IsEnabled = false });
+            return;
+        }
+
+        foreach (var src in _cfg.Sources)
+        {
+            var item = new MenuItem { Header = SourceLabel(src), IsCheckable = true, IsChecked = src.Enabled };
+            item.Click += (_, _) => ToggleSource(src, item);
+            _sourcesMenu.Items.Add(item);
+            // Keyed by url (see BorderHealthState/SourceHealthInput.Key --
+            // url is the same reliable join key BeaconConfig.
+            // SaveSourceEnabled already uses, since it's the one field
+            // HttpSourcePoller actually requires to be non-empty) so
+            // UpdateSourcesMenuHealth can find this item again on every
+            // poll tick without rebuilding the whole submenu.
+            if (!string.IsNullOrWhiteSpace(src.Url)) _sourceMenuItemsByUrl[src.Url] = item;
+        }
+    }
+
+    // Updates each Sources submenu item's header with a per-source health
+    // glyph (v2 wrap-up Pass C -- see docs/lamp-semantics.md "Widget border
+    // health"): ✓ reachable, ⏱ timing out (failing, not yet past the
+    // debounce threshold), ✗ down (debounced/committed), plus a
+    // last-success age. A disabled source gets no glyph at all (see
+    // BorderHealthState -- a disabled source is never "down"). Called every
+    // poll tick in multi-source (HTTP) mode only -- see PollAsync; local-dir
+    // mode has no `sources` list, so there's nothing here to update (the
+    // border itself is that mode's single-implicit-source health signal --
+    // see docs/lamp-semantics.md for that documented trade-off).
+    private void UpdateSourcesMenuHealth(IReadOnlyList<SourceHealthSnapshot> perSource)
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var snap in perSource)
+        {
+            if (!_sourceMenuItemsByUrl.TryGetValue(snap.Key, out var item)) continue;
+            var src = _cfg.Sources.FirstOrDefault(s => string.Equals(s.Url, snap.Key, StringComparison.Ordinal));
+            if (src is null) continue;
+
+            var glyph = !snap.Enabled ? "" : snap.CommittedDown ? "✗ " : snap.TimingOut ? "⏱ " : "✓ ";
+            var ageSuffix = snap.LastSuccess.HasValue ? $" ({FormatAge(now - snap.LastSuccess.Value)} ago)" : "";
+            item.Header = $"{glyph}{SourceLabel(src)}{ageSuffix}";
+        }
+    }
+
+    // Compact "3s"/"2m"/"1h" age formatter for the Sources submenu's
+    // last-success suffix -- never needs sub-second precision (polls are
+    // seconds apart at the fastest configured poll_interval_ms), so this
+    // stays a simple 3-bucket formatter rather than pulling in a
+    // full duration-formatting dependency for one menu label.
+    private static string FormatAge(TimeSpan age)
+    {
+        if (age < TimeSpan.Zero) age = TimeSpan.Zero;
+        if (age.TotalMinutes < 1) return $"{(int)age.TotalSeconds}s";
+        if (age.TotalHours < 1) return $"{(int)age.TotalMinutes}m";
+        return $"{(int)age.TotalHours}h";
+    }
+
+    private static string SourceLabel(SourceConfig src)
+    {
+        if (!string.IsNullOrWhiteSpace(src.Name)) return src.Name;
+        return string.IsNullOrWhiteSpace(src.Url) ? "(unnamed source)" : src.Url;
+    }
+
+    private void ToggleSource(SourceConfig src, MenuItem item)
+    {
+        src.Enabled = !src.Enabled;
+        item.IsChecked = src.Enabled;
+        BeaconConfig.SaveSourceEnabled(src.Url, src.Enabled);
+        _ = PollAsync(); // fire-and-forget: PollAsync never throws (see its own contract)
+    }
+
     private void OpenConfig()
     {
         try
@@ -580,8 +826,9 @@ public sealed class MainWindow : Window
         ApplyBorder();
         RefreshModeChecks();
         RefreshTrayStyleChecks();
+        RefreshSourcesMenu();
         ApplyMode();
-        Poll();
+        _ = PollAsync(); // fire-and-forget: PollAsync never throws (see its own contract)
     }
 
     // Applies _cfg.Mode: shows/hides the floating lamp window and the tray
@@ -617,35 +864,115 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void Poll()
+    // Re-entrancy guard: an HTTP-sources poll (PollAsync's "await
+    // HttpSourcePoller.FetchAllAsync" branch) can, in principle, take longer
+    // than poll_interval_ms (a slow/hanging source, before its own
+    // HttpClient.Timeout trips) -- without this guard, the DispatcherTimer
+    // could fire a second overlapping PollAsync while the first is still
+    // awaiting a source. Local-dir mode never awaits anything, so this is a
+    // no-op there in practice, but the guard is unconditional/cheap either way.
+    private bool _polling;
+
+    // v2 Phase 1 (see docs/architecture-v2.md): if `sources` is configured,
+    // poll every HTTP source and merge (multi-source mode); otherwise fall
+    // back to the original local-dir read (SessionStore.Load against
+    // BeaconConfig.SessionsDir) -- completely unchanged from v1. This is the
+    // "local-dir source mode is a still-supported fallback" contract.
+    private async Task PollAsync()
     {
-        var now = DateTimeOffset.UtcNow;
-        var sessions = SessionStore.Load(BeaconConfig.SessionsDir, now, _cfg.DropMinutes, deleteExpired: true);
-        var result = LampReducer.Reduce(sessions, now, _cfg);
+        if (_polling) return;
+        _polling = true;
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            List<SessionRecord> sessions;
+            var multiSource = _cfg.Sources.Count > 0;
+            List<SourceHealthInput> healthInputs;
 
-        _redDeb.Update(result.Red, now);
-        _amberDeb.Update(result.Amber, now);
-        _greenDeb.Update(result.Green, now);
+            if (multiSource)
+            {
+                var fetchResults = await HttpSourcePoller.FetchAllAsync(_cfg.Sources).ConfigureAwait(true);
+                var merged = HttpSourcePoller.Merge(fetchResults);
+                // Same drop_minutes cutoff as local-dir mode, but WITHOUT
+                // deletion -- an HTTP source's underlying files are never
+                // this widget's to clean up (see SessionStore.FilterFresh).
+                sessions = SessionStore.FilterFresh(merged, now, _cfg);
+                // Border-health input (v2 wrap-up Pass C): one entry per
+                // configured source, keyed by url -- see
+                // BorderHealthState.Update and SourceFetchResult's own
+                // per-source degrade contract (Ok=false, never throws).
+                healthInputs = fetchResults
+                    .Select(r => new SourceHealthInput
+                    {
+                        Key = r.Url,
+                        Name = string.IsNullOrWhiteSpace(r.Name) ? r.Url : r.Name,
+                        Enabled = r.Enabled,
+                        Ok = r.Ok,
+                    })
+                    .ToList();
+            }
+            else
+            {
+                sessions = SessionStore.Load(BeaconConfig.SessionsDir, now, _cfg, deleteExpired: true, out var localOk);
+                // Local-dir mode has no `sources` list -- the single
+                // implicit local source's health is the directory read's
+                // own success/failure (see SessionStore.Load's `out ok`
+                // and docs/lamp-semantics.md "Widget border health").
+                healthInputs = new List<SourceHealthInput>
+                {
+                    new() { Key = BorderHealthState.LocalSourceKey, Name = "local session directory", Enabled = true, Ok = localOk },
+                };
+            }
 
-        // Context label tracks the raw (pre-debounce) priority pick; any
-        // mismatch during a brief debounce hold is momentary and self-heals
-        // within debounce_ms.
-        _contextLabel = result.ContextLabel;
+            var borderResult = _borderHealth.Update(healthInputs, now, _cfg);
+            _borderTreatment = borderResult.Treatment;
+            _anyHealthySource = borderResult.AnyHealthySource;
+            if (multiSource) UpdateSourcesMenuHealth(borderResult.Sources);
 
-        Render();
+            var result = LampReducer.Reduce(sessions, now, _cfg, tagHostSource: multiSource);
+
+            // Snapshot the COMMITTED (rendered) lamp state from before this
+            // poll's debounce update -- LampEffectsState needs both sides of
+            // the transition to tell "just turned on" (entry-pulse) apart
+            // from "already was on" (green-pulse's own guard) -- see
+            // LampEffectsState.Update.
+            var previousSnapshot = new LampsSnapshot(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed);
+
+            _redDeb.Update(result.Red, now);
+            _amberDeb.Update(result.Amber, now);
+            _greenDeb.Update(result.Green, now);
+
+            var currentSnapshot = new LampsSnapshot(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed);
+            var effects = _effects.Update(sessions, previousSnapshot, currentSnapshot, now, _cfg);
+            _redEscalated = effects.RedEscalated;
+            if (effects.GreenPulse || effects.EntryPulseGreen) TriggerGreenAckPulse();
+
+            // Context label tracks the raw (pre-debounce) priority pick; any
+            // mismatch during a brief debounce hold is momentary and self-heals
+            // within debounce_ms.
+            _contextLabel = result.ContextLabel;
+
+            Render();
+        }
+        finally
+        {
+            _polling = false;
+        }
     }
 
     private void Render()
     {
-        SetDot(_redDot, _redDeb.Committed, _cfg.Colors.Red);
+        SetDot(_redDot, _redDeb.Committed, _cfg.Colors.Red, _redEscalated);
         SetDot(_amberDot, _amberDeb.Committed, _cfg.Colors.Amber);
         SetDot(_greenDot, _greenDeb.Committed, _cfg.Colors.Green);
         ApplyWorkingEffect();
+        ApplyIdleHeartbeat();
+        ApplyBorderHealth(_borderTreatment);
 
         var tooltip = string.IsNullOrEmpty(_contextLabel) ? "Beacon — idle" : _contextLabel;
         ToolTip = tooltip;
 
-        _tray?.UpdateState(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed, _blinkPhaseOn, _cfg, tooltip);
+        _tray?.UpdateState(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed, _blinkPhaseOn, _cfg, tooltip, _redEscalated);
     }
 
     // Governs the green ("working") lamp's solid|pulse rendering -- see
@@ -653,6 +980,14 @@ public sealed class MainWindow : Window
     // takes a pulse option; its Off/Blink/Solid states are the whole story.
     private void ApplyWorkingEffect()
     {
+        // While a green ack-pulse (green-pulse / entry-pulse -- see
+        // TriggerGreenAckPulse) is playing, it owns the green dot's Opacity;
+        // stepping aside here means the two never fight over the same
+        // DependencyProperty. The ack pulse's own Completed handler calls
+        // this method again once it's done, to (re)apply whatever steady
+        // state (solid or continuous breathing) actually belongs now.
+        if (_greenAckPulsing) return;
+
         var greenLit = _greenDeb.Committed == LampEffect.Solid;
         var wantPulse = string.Equals(_cfg.WorkingEffect, "pulse", StringComparison.OrdinalIgnoreCase) && greenLit;
 
@@ -669,7 +1004,94 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void SetDot(Ellipse dot, LampEffect effect, string onHex)
+    // Shared brief (~3x) pulse animation behind BOTH green-pulse (config
+    // green_pulse_on_update -- a working session's ts advanced without
+    // changing the lamp color) and entry-pulse (config entry_pulse -- green
+    // just turned on): see docs/lamp-semantics.md "Green-pulse" /
+    // "Entry-pulse". A fresh animation instance every call (rather than one
+    // shared/static instance) since Completed handlers are attached
+    // per-call and would otherwise accumulate across repeated triggers.
+    // Re-entrant-safe: a trigger that arrives while one is already playing
+    // is dropped rather than restarting/stacking a second pulse (subtle,
+    // non-distracting per the design brief -- restacking would just look
+    // like flickering).
+    private static DoubleAnimation NewGreenAckPulseAnimation() => new(1.0, 0.3, TimeSpan.FromMilliseconds(220))
+    {
+        AutoReverse = true,
+        RepeatBehavior = new RepeatBehavior(3),
+        EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+    };
+
+    private void TriggerGreenAckPulse()
+    {
+        if (_greenAckPulsing) return;
+        _greenAckPulsing = true;
+
+        // BeginAnimation on the same DependencyProperty always wins with
+        // the most recent call, so this would get silently replaced anyway
+        // -- stopping the continuous working_effect="pulse" animation
+        // explicitly first just keeps intent clear at the call site.
+        _greenDot.BeginAnimation(UIElement.OpacityProperty, null);
+
+        var anim = NewGreenAckPulseAnimation();
+        anim.Completed += (_, _) =>
+        {
+            _greenAckPulsing = false;
+            _greenDot.BeginAnimation(UIElement.OpacityProperty, null);
+            _greenDot.Opacity = 1;
+            ApplyWorkingEffect(); // resume solid, or the continuous breathing pulse, whichever cfg wants now
+        };
+        _greenDot.BeginAnimation(UIElement.OpacityProperty, anim);
+    }
+
+    // Idle-heartbeat (config idle_heartbeat, default true -- see
+    // docs/lamp-semantics.md "Idle heartbeat"): when every lamp is off, a
+    // faint/slow breathing animation across all 3 (off-colored) dots shows
+    // the widget itself is alive, not frozen/crashed. Deliberately fainter
+    // (1.0 -> 0.65, vs working_effect="pulse"'s 1.0 -> 0.35) and slower (4s
+    // per half-cycle, vs 1.4s) than any real lamp effect, so it's never
+    // mistaken for activity. Floating widget only -- see BeaconConfig's
+    // IdleHeartbeat field comment for why the tray doesn't get this too.
+    // Mutually exclusive with ApplyWorkingEffect()/TriggerGreenAckPulse() by
+    // construction: this only ever applies when green is Off, and those
+    // only ever apply when green is lit.
+    private static DoubleAnimation NewIdleHeartbeatAnimation() => new(1.0, 0.65, TimeSpan.FromSeconds(4.0))
+    {
+        AutoReverse = true,
+        RepeatBehavior = RepeatBehavior.Forever,
+        EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+    };
+
+    private void ApplyIdleHeartbeat()
+    {
+        var current = new LampsSnapshot(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed);
+        // v2 wrap-up Pass C idle-heartbeat coupling fix: gated on
+        // _anyHealthySource (refreshed once per poll -- see PollAsync) so
+        // an all-enabled-sources-down widget never gets this reassuring
+        // "all calm" pulse, even though every lamp being off looks
+        // identical either way -- see LampEffectsState.ShouldShowIdleHeartbeat.
+        var want = LampEffectsState.ShouldShowIdleHeartbeat(current, _cfg, _anyHealthySource);
+
+        if (want && !_idleHeartbeatActive)
+        {
+            _idleHeartbeatActive = true;
+            foreach (var dot in new[] { _redDot, _amberDot, _greenDot })
+            {
+                dot.BeginAnimation(UIElement.OpacityProperty, NewIdleHeartbeatAnimation());
+            }
+        }
+        else if (!want && _idleHeartbeatActive)
+        {
+            _idleHeartbeatActive = false;
+            foreach (var dot in new[] { _redDot, _amberDot, _greenDot })
+            {
+                dot.BeginAnimation(UIElement.OpacityProperty, null);
+                dot.Opacity = 1;
+            }
+        }
+    }
+
+    private void SetDot(Ellipse dot, LampEffect effect, string onHex, bool escalated = false)
     {
         var lit = effect switch
         {
@@ -684,7 +1106,12 @@ public sealed class MainWindow : Window
         var offHex = string.Equals(_cfg.OffStyle, "tinted", StringComparison.OrdinalIgnoreCase)
             ? BeaconConfig.Darken(onHex)
             : _cfg.Colors.Off;
-        var hex = lit ? onHex : offHex;
+        // Red-escalation (config red_escalate_minutes -- see
+        // docs/lamp-semantics.md "Red-escalation"): the "on" phase of an
+        // escalated lamp renders brighter than its configured color; the
+        // "off" phase (and every other lamp) is unaffected.
+        var effectiveOnHex = escalated ? BeaconConfig.Brighten(onHex) : onHex;
+        var hex = lit ? effectiveOnHex : offHex;
         try
         {
             dot.Fill = (Brush)new BrushConverter().ConvertFromString(hex)!;

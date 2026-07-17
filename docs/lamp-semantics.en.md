@@ -4,10 +4,13 @@
 
 This is the canonical spec for Beacon's 3-lamp model — both the per-session
 state machine on the hook side, and how the widget renders those states. If
-this file and the code (`hook/beacon-hook.sh`, `hook/beacon-hook.ps1`,
-`windows/beacon-widget/LampReducer.cs`, `windows/beacon-widget/MainWindow.cs`,
-`windows/beacon-widget/TrayIcon.cs`) ever disagree, one of them is wrong — fix
-both. See also [`event-schema.en.md`](event-schema.en.md) for the exact
+this file and the code (`adapters/claude/hook.sh`, `adapters/claude/hook.ps1`,
+`adapters/_lib/beacon_adapter_engine.py` (where the state machine actually
+lives), `windows/beacon-widget/LampReducer.cs`,
+`windows/beacon-widget/MainWindow.cs`, `windows/beacon-widget/TrayIcon.cs`,
+`windows/beacon-widget/LampEffectsState.cs`,
+`windows/beacon-widget/BorderHealthState.cs`)
+ever disagree, one of them is wrong — fix both. See also [`event-schema.en.md`](event-schema.en.md) for the exact
 per-session JSON contract these states are written into, [`config.en.md`](config.en.md)
 for every widget/hook config key, and the repo root [`README.en.md`](../README.en.md)
 for the wider project overview.
@@ -36,7 +39,7 @@ key reference in [`config.en.md`](config.en.md).
 
 ## Per-session state machine (the hook's side)
 
-The hook (`hook/beacon-hook.sh` and, identically, `hook/beacon-hook.ps1`)
+The hook (`adapters/claude/hook.sh` and, identically, `adapters/claude/hook.ps1`)
 tracks, per main session (keyed by `session_id`), two pieces of internal
 bookkeeping — never exposed to the widget directly, just used to decide what
 `state` to write:
@@ -110,6 +113,11 @@ tick. Multiple sessions/states coexist naturally.
 | Amber | no session is `bg_done` (or the only `bg_done` session(s) have gone stale) | ≥1 `bg_done` session is past its brief blink window, stays solid indefinitely from there | a `bg_done` session is within `done_blink_seconds` of the moment it entered `bg_done` |
 | Green | no session is `working` | ≥1 session is `working` — flat (`working_effect: "solid"`, default) or a slow breathing fade (`working_effect: "pulse"`) | — |
 
+**Note**: a `working` session's "off"/"expired" decision uses
+`working_max_minutes`, *not* `stale_minutes` -- see "State-aware staleness"
+below. Red/amber (`waiting`/`bg_done`) are unaffected and still use
+`stale_minutes`/`drop_minutes`.
+
 `working_effect: "pulse"` is a floating-widget-only rendering choice (the
 lamp's Off/Solid *state* from the table above is unchanged either way). The
 tray icon's mini-lamp always renders green as flat solid/off, regardless of
@@ -163,6 +171,245 @@ correctly at any Windows display-scale setting (100%, 125%, 150%, ...), not
 just 100% — layout is entirely device-independent (`StackPanel` + margins,
 no hardcoded pixel positions), and the window re-layouts correctly if
 dragged to a monitor with a different scale factor.
+
+## State-aware staleness (v2 wrap-up Pass B)
+
+**The bug this fixes**: the hook only re-stamps `ts` when an **event**
+(`turn_start`/`notify`/`turn_end`/`subagent_*`) actually fires. A long turn
+with no sub-events in the middle (no tool calls, no subagent activity) ages
+its `ts` past `stale_minutes` (lamp stops counting, goes dark) and then
+`drop_minutes` (file deleted) with zero real signal that anything went
+wrong -- even though the session is genuinely, actively still running. Its
+real terminator is the hook's `Stop` event, never a timeout.
+
+**The fix**: `working` no longer uses the short `stale_minutes`/
+`drop_minutes` cutoffs to decide "still active"/"drop the file" -- it uses
+its own separate, much more generous safety cap, `working_max_minutes`
+(default 720 minutes = 12h; 0 = never expires). `waiting` and `bg_done` are
+unaffected -- they're awaiting-Evan states, so if genuinely abandoned they
+should still clear on the original short cutoffs. This distinction lives in
+one place, `windows/beacon-widget/Staleness.cs`, shared by all three
+consumers: `SessionStore.Load` (the local-dir "delete the file" decision),
+`SessionStore.FilterFresh` (the HTTP multi-source path, filter-only, never
+deletes), and `LampReducer.Reduce` (the "counts toward a lamp" activeness
+decision) -- one shared cutoff decision, so it's never state-aware in one
+place and not another. Both local-dir mode and HTTP multi-source consumer
+mode go through this same `Staleness` logic.
+
+**The producer-side companion fix (keep-alive)**: widening the cutoff alone
+isn't enough -- see `adapters/claude/README.md` "Keep-alive": Claude Code's
+`PreToolUse`/`PostToolUse` events are now also bound to the shared engine's
+`touch` op, re-stamping `ts` before and after every tool call (touching
+`ts` only, never changing `state`). A turn that's genuinely busy calling
+tools stays fresh on its own, without ever needing the `working_max_minutes`
+safety net -- that cap only ever matters when the hook has genuinely crashed
+or `Stop` never fired at all.
+
+## Lamp effects (v2 polish)
+
+On top of the off/solid/blink model above, 4 additional effects layer in,
+all implemented widget-side only (no hook change needed), each with its own
+`config.json` toggle, all on by default (`red_escalate_minutes` defaults to
+`5`; `0` disables it). Implemented in
+`windows/beacon-widget/LampEffectsState.cs` — a pure, headlessly-unit-testable
+tracker class that fills in exactly the "compare this poll against a
+previous one" gap `LampReducer` deliberately doesn't cover (it's a
+stateless, single-pass reducer by design — see its own class comment).
+
+### Green-pulse
+
+A session stays `working` (green already solid), but its record `ts`
+advances between polls — i.e. "something happened, but the lamp color
+didn't change" (a new turn started, or the main turn ended while a subagent
+keeps going) — the green lamp briefly pulses ~3x, then settles back to
+solid. This is exactly the "something happened but the color didn't change"
+acknowledgement Evan asked for.
+
+- Tracks the last-observed `ts` per `(host, sid)`; a positive `ts` delta
+  only triggers once a prior baseline exists for that session — **first
+  sight of a session** (no baseline yet) never triggers, and mere poll
+  jitter (no `ts` change) never triggers either.
+- Only fires when green was ALREADY solid both before and after this poll
+  (not a fresh off→on transition) — that transition belongs to entry-pulse
+  below instead; this guard is what keeps the two mutually exclusive rather
+  than double-firing on the same transition.
+- Config: `green_pulse_on_update` (default `true`).
+- Floating widget only, same precedent as `working_effect` (see "Tray
+  limitations" below) — the tray's mini green lamp always renders flat.
+
+### Entry-pulse
+
+A lamp's COMMITTED (actually-rendered, post-debounce) effect transitions
+from off to lit (solid or blink) this poll — give it one brief pulse, for
+consistency with red's existing blink and amber's existing brief
+blink-then-solid. Since red and amber already have their own on-entry
+flourish, this effect is mainly visible on **green** the first time it
+lights — which is exactly the case Evan asked for.
+
+- Config: `entry_pulse` (default `true`).
+- Floating widget only, same rationale as green-pulse.
+- Shares the same pulse animation as green-pulse
+  (`MainWindow.TriggerGreenAckPulse`) — both are fundamentally "green, give
+  me one brief ack", just with different triggers.
+
+### Red-escalation
+
+A `waiting` (red) session left unattended past `red_escalate_minutes`
+(default `5`; `0` = disabled) gets its blink escalated one step — brighter
+and more attention-grabbing (`BeaconConfig.Brighten`, scaling the red lamp's
+lit color toward white) — rather than escalating forever into something
+obnoxious: **one step only**, then it stays there.
+
+The elapsed-time basis is deliberately **not** the record's own `ts`, but
+the widget's own "first observed this session as `waiting`" clock. Why: the
+shared engine's (`adapters/_lib/beacon_adapter_engine.py`, which
+`adapters/claude/hook.sh`/`hook.ps1` both ultimately call into) `write_sid()`
+unconditionally re-stamps `ts` to the current time on EVERY write — including
+an idle `Notification` that
+re-affirms "still waiting" without changing state. Basing the elapsed time
+directly on `ts` would let that kind of repeat re-affirmation keep resetting
+the clock, so a session might never actually escalate. The widget instead
+tracks, per `(host, sid)`, the first time it observed that session in
+`waiting`; that record is cleared the moment the session leaves `waiting`
+(see `LampEffectsState.PruneMissing`), so the next time it waits again is a
+fresh clock, not a resumed one.
+
+- Config: `red_escalate_minutes` (default `5`; `0` = disabled).
+- Applies to **both the floating widget and both tray styles** — it's just
+  a brighter "lit" color swap, not a cadence change, so it needs no extra
+  timer and both surfaces reuse the same color-resolution path (the
+  `redEscalated` parameter on `MainWindow.SetDot` / `TrayIcon.UpdateState`).
+
+### Idle heartbeat
+
+When all 3 lamps are off AND at least one enabled source is confirmed
+healthy (no sessions at all, but the widget can actually see that), a very
+faint, very slow "alive" breathing effect layers onto all 3 dots, so you can
+tell the widget itself is alive versus frozen/crashed. Deliberately fainter
+and slower than any real lamp effect (amplitude `1.0→0.65`, 4s half-cycle,
+versus `working_effect: "pulse"`'s `1.0→0.35`, 1.4s half-cycle) so it's never
+mistaken for actual activity.
+
+- Config: `idle_heartbeat` (default `true`).
+- Floating widget only. The tray icon's redraw model only repaints when its
+  render "signature" changes (see `TrayIcon.UpdateState`'s `signature`
+  dedup check) — there's no continuous-animation loop to hook into there.
+  Making this work on the tray too would need a dedicated redraw loop,
+  which is out of scope for this pass — deliberately left as a
+  floating-widget-only feature, documented here as a known limitation
+  rather than forcing an awkward tray approximation.
+
+**Idle-heartbeat / border-health coupling (v2 wrap-up Pass C fix)**: before
+this pass, the heartbeat played whenever all 3 lamps were off, full stop —
+which wrongly included the case where every enabled source is unreachable
+(no data at all, not genuine calm-idle). The heartbeat now requires BOTH "no
+active sessions" (all 3 lamps off, unchanged) AND ">=1 enabled source
+confirmed healthy" (`BorderHealthResult.AnyHealthySource` — see "Widget
+border health" below) — `LampEffectsState.ShouldShowIdleHeartbeat` takes
+this as an explicit third parameter now. An all-sources-down widget shows
+the blackout border instead (below) and gets NO heartbeat: the lamps read
+as unknown/not-trustworthy in that state, never as a falsely-reassuring
+"everything's calm."
+
+## Widget border health (v2 wrap-up Pass C)
+
+The housing **border** (the whole-widget FRAME — `border_thickness`/
+`border_color`, see "Housing border" above — never the 3 lamp dots
+themselves) is a second, separate signal, layered on top of everything
+above: an AGGREGATE reachability channel across every currently ENABLED
+source, deliberately ORTHOGONAL to the 3 lamps. The lamps answer "what's
+happening in the sessions this widget can currently see"; the border
+answers "can this widget currently see anything at all, from every source
+it's supposed to be watching". A down source could otherwise hide a
+genuinely red/waiting session behind a calm "all lamps off" — the border is
+the independent signal that tells you not to trust that calm reading.
+Implemented in `windows/beacon-widget/BorderHealthState.cs` (a pure,
+per-poll-history tracker, same "one instance lives for the widget's whole
+lifetime" shape as `LampEffectsState`) and applied by
+`MainWindow.ApplyBorderHealth`.
+
+**Sources, in both modes**: in HTTP multi-source mode (`sources` configured
+— see [`architecture-v2.en.md`](architecture-v2.en.md) "Widget: multi-source
+consumer"), each configured `sources` entry is its own source, keyed by
+`url`, fed from `HttpSourcePoller`'s own per-source `Ok`/`Enabled` result
+every poll tick (never a throw — see that class's per-source-degrade
+contract). **Local-dir mode has no `sources` list at all** — there is a
+single IMPLICIT local source (`BorderHealthState.LocalSourceKey`), whose
+health is the local sessions-directory read's own success/failure:
+`SessionStore.Load` now has an `out bool ok` signal, true unless the
+directory enumeration itself threw (a genuine read failure — permission
+error, I/O error, etc.); a directory that simply doesn't exist yet (nothing
+ever written) or is merely empty (no active sessions) is NOT a failure. A
+local read failure is thus treated exactly like "the single implicit source
+went down" for border-health purposes, documented here as the local-dir
+equivalent of an HTTP source's per-source degrade.
+
+**3 treatments** (`BorderTreatment` — `Healthy` / `Degraded` / `Blackout`),
+computed once per poll tick from the CURRENT set of enabled sources'
+debounced (see below) health:
+
+| Treatment | When | Border look |
+|-----------|------|--------------|
+| `Healthy` | Every enabled source reachable (or `border_health_enabled: false`, or zero sources enabled at all) | The plain, configured look (`border_color`/`border_thickness`) — completely unchanged from before this feature existed |
+| `Degraded` | ≥1 enabled source down, but ≥1 still up | The border color slowly pulses (1.6s half-cycle) between `border_color` and `border_degraded_color` (default a neutral slate-blue, `#5B7A99`) |
+| `Blackout` | EVERY enabled source down | The border color pulses faster (0.8s half-cycle) between a near-black neutral tone and `border_blackout_color` (default a light neutral grey/silver, `#C9CDD3`) — an attention state |
+
+**Deliberately never a red/amber hue** — both pulse colors are neutral
+tones by design (slate-blue, grey/silver), specifically so the border can
+never be confused with a lit red (`waiting`) or amber (`bg_done`) lamp; the
+border communicates reachability, the lamps communicate session state, and
+conflating their colors would blur that distinction. The pulse (an
+animated `ColorAnimation` on the housing `Border`'s `BorderBrush`) is itself
+the "pattern/animation" cue that distinguishes a border-health state from
+the lamps' own off/solid/blink vocabulary.
+
+**Debounce (no flapping)**: a source is only DECLARED down after
+`border_health_debounce_failures` (default `3`) CONSECUTIVE failed polls —
+a single blip never flips the border. Recovery is always immediate: the
+very next successful poll clears that source's down state right away, no
+debounce on the way back up. This asymmetry (slow-to-declare-down,
+instant-to-clear) is the whole "no flapping" contract — see
+`BorderHealthState`'s own class comment.
+
+**A disabled source is never "down"** — `sources` entries with
+`"enabled": false` (paused from the Sources submenu — see "Settings menu"
+below) are excluded from the aggregate entirely and never contribute a
+failure, so intentionally pausing a source (e.g. the office PC when away)
+never degrades or blacks out the border. If EVERY source is disabled (zero
+enabled sources), the border stays `Healthy` (an intentional user choice,
+not a failure) but the idle-heartbeat gate (`AnyHealthySource`) is `false`
+in that case too — no source is confirmed healthy to gate a reassuring
+pulse on, since there's nothing left enabled to check.
+
+**Per-source health glyph (Sources submenu)**: in HTTP multi-source mode,
+each `sources` entry in the settings menu's Sources submenu (see "Settings
+menu" below) is refreshed every poll tick (`MainWindow.
+UpdateSourcesMenuHealth`) with a leading glyph plus a last-success age
+suffix: `✓` reachable, `⏱` timing out (failing this poll, but not yet past
+the debounce threshold), `✗` down (debounced/committed). A disabled entry
+gets no glyph at all. **Local-dir mode has no `sources` list**, so there's
+nothing to add a glyph to there — the border itself is that mode's health
+signal instead (see "Sources, in both modes" above).
+
+**Master opt-out**: `border_health_enabled` (default `true`) — `false`
+forces the border to always render `Healthy` (the plain look) regardless of
+actual source health, AND makes the idle-heartbeat gate fall back to its
+pre-existing "all lamps off, full stop" trigger (see "Idle-heartbeat /
+border-health coupling" above) — a complete opt-out to the exact behavior
+from before this feature existed.
+
+Config keys: `border_health_enabled`, `border_health_debounce_failures`,
+`border_degraded_color`, `border_blackout_color` — see
+[`config.en.md`](config.en.md) for full defaults/detail.
+
+### Tray limitations, at a glance
+
+| Effect | Floating | Tray (combined / separate) |
+|--------|----------|------------------------------|
+| Green-pulse | Yes | No (same precedent as `working_effect: pulse` — the mini lamp always renders flat) |
+| Entry-pulse | Yes (mainly visible on green) | No (same reason) |
+| Red-escalation | Yes | Yes (just a brighter "lit" color swap, no animation needed) |
+| Idle heartbeat | Yes | No (no continuous redraw loop on the tray surface — see above) |
 
 ## Surfaces: floating / tray / both
 
@@ -368,8 +615,9 @@ tray/cursor position, never a fixed screen corner:
 
 - **Mode** — Floating / Tray / Both (radio-style; switches live, persists to `config.json`)
 - **Tray Style** — Combined / Separate (radio-style; only takes visible effect while Mode is Tray or Both, but always settable ahead of switching into one of those — switches live, persists to `config.json`; see "Tray style: combined / separate" above)
+- **Sources** (v2 Phase 2 — see [`architecture-v2.en.md`](architecture-v2.en.md) "Widget: multi-source consumer") — one checkable item per configured `sources` entry, labeled by its `name` (falling back to its `url` if unnamed); unchecking pauses that source (e.g. the office PC when away) without deleting its config entry — a disabled source is never polled at all (zero requests), takes effect on the very next poll tick, and persists to `config.json`. Reads "No sources configured" (disabled placeholder) when the list is empty. Each item's label is also prefixed every poll tick with a per-source health glyph + last-success age (v2 wrap-up Pass C — see "Widget border health" above): `✓` reachable, `⏱` timing out, `✗` down; a disabled entry gets no glyph
 - **Open config…** — opens `config.json` in the OS default editor (writes the full commented template — see [`config.en.md`](config.en.md) — first if it doesn't exist yet)
-- **Reload config** — re-reads `config.json` and applies it immediately (poll/blink intervals, debounce, colors, dock corner, stale/drop minutes, mode, tray style, working effect, background opacity, border thickness/color, off style) without restarting the widget
+- **Reload config** — re-reads `config.json` and applies it immediately (poll/blink intervals, debounce, colors, dock corner, stale/drop minutes, mode, tray style, working effect, background opacity, border thickness/color, off style, the 4 toggles from "Lamp effects" above: `green_pulse_on_update`, `entry_pulse`, `red_escalate_minutes`, `idle_heartbeat`, plus the border-health keys from "Widget border health" above: `border_health_enabled`, `border_health_debounce_failures`, `border_degraded_color`, `border_blackout_color`) without restarting the widget
 - **Quit**
 
 ## Widget rendering — design decisions

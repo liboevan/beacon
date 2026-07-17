@@ -32,8 +32,9 @@ Mode/Tray Style,都会把 `config.json` 重写成纯粹的、不带注释的 JSO
 | `blink_interval_ms` | `500` | 一盏闪烁的灯 开/关 切换的周期 |
 | `debounce_ms` | `1200` | 一个原始灯值在被显示出来之前,必须保持不变的最短时间 |
 | `dock_corner` | `"top-right"` | `top-right` \| `top-left` \| `bottom-right` \| `bottom-left`——首次运行时的默认停靠位置,距屏幕边缘约 36px 边距。只在挂件第一次被拖动之前生效;之后由 `window_x`/`window_y`(见下文)接管 |
-| `stale_minutes` | `15` | 一个会话多久没有更新之后,就不再计入任何灯的统计 |
-| `drop_minutes` | `20` | 一个会话多久没有更新之后,其文件会被删除 |
+| `stale_minutes` | `15` | 一个会话多久没有更新之后,就不再计入任何灯的统计。**不适用于 `working` 会话**——见下面 `working_max_minutes`(见 [`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期") |
+| `drop_minutes` | `20` | 一个会话多久没有更新之后,其文件会被删除。**不适用于 `working` 会话**——见下面 `working_max_minutes` |
+| `working_max_minutes` | `720` | 仅针对 `working` 会话的独立安全上限(单位分钟):`working` 会话的真正终点是 hook 的 `Stop` 事件,而不是超时,所以它完全不用上面两个短 cutoff,而是等这么多分钟没有更新之后才不再计入灯的统计 / 删除文件——足够宽松,一次真实的长任务不会被误判,只有 hook 真的崩溃(`Stop` 从未触发)才会最终被清理。`0` = 永不过期(`working` 会话的文件永远不会因为过期被删除)。见 [`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期" |
 | `done_blink_seconds` | `6` | 一个会话进入 `bg_done` 状态时,黄灯闪烁多久之后转为常亮(常亮会一直持续,直到该会话离开 `bg_done` 或过期) |
 | `mode` | `"both"` | `floating` \| `tray` \| `both`——哪些呈现方式渲染(见 [`lamp-semantics.md`](lamp-semantics.md)"呈现方式:浮窗 / 托盘 / 双模式")。可从设置菜单实时切换 |
 | `tray_style` | `"combined"` | `combined` \| `separate`——一个迷你三色灯托盘图标,或者 3 个独立的全尺寸单灯托盘图标(见 [`lamp-semantics.md`](lamp-semantics.md)"托盘样式:combined / separate")。仅在 `mode` 为 `tray` 或 `both` 时有意义。可从设置菜单的 Tray Style 子菜单实时切换 |
@@ -44,7 +45,16 @@ Mode/Tray Style,都会把 `config.json` 重写成纯粹的、不带注释的 JSO
 | `off_style` | `"tinted"` | `neutral` \| `tinted`——灭灯要么显示为纯色的 `colors.off`,要么显示为该灯自身点亮色的加深版本(见 [`lamp-semantics.md`](lamp-semantics.md)"灭灯样式")。可通过"Reload config"实时切换 |
 | `pin_all_desktops` | `true` | 为 `true` 时,浮窗挂件会被固定,跟随你切换到 Windows 的每一个虚拟桌面,而不是只显示在它被创建时所在的那一个(见 [`lamp-semantics.md`](lamp-semantics.md)"固定到所有虚拟桌面")。尽力而为——即便失败也绝不会阻塞启动或让挂件崩溃。只在启动时应用一次,无法通过"Reload config"实时切换(需要修改后重新启动) |
 | `toast` | `"red"` | `red` \| `all` \| `off`——由**hook**读取,而非挂件(见 [`event-schema.md`](event-schema.md)"Toast 通知(hook 的副作用)") |
+| `sources` | `[]` | 一个 `{ "name", "url", "token", "enabled" }` 列表,轮询 `GET {url}/sessions`(带 `Authorization: Bearer <token>`),取代直接读取本地 sessions 目录。空数组(默认)= 本地目录模式,与 v1 完全一致——仍然被支持的兜底路径。非空 = **并发**轮询每一个**已启用**的 source(各自带独立的短超时,v2 Phase 2),按 `host`+`sid` 合并全部会话,并按 host/source 给上下文标签打标签。`name` 是设置菜单 Sources 子菜单里的显示标签(省略时回退为 `url`)。`enabled`(默认 `true`,v2 Phase 2)可以从该子菜单暂停某个 source(例如离开办公室时的那台 PC)而不必删掉它的配置——被禁用的 source 完全不会被轮询(零请求),实时切换,持久化写回 `config.json`。某个 source 这一轮失败/超时,只贡献 0 个会话,不影响其他 source(绝不会把过期数据当成活的显示)。见 [`serve.md`](serve.md)(如何跑 `beacon-serve`)、[`architecture-v2.md`](architecture-v2.md)"挂件:多源消费者" |
 | `window_x` / `window_y` | 未设置 | 浮窗挂件最后一次被拖动到的屏幕位置。不建议手动编辑——挂件会在拖动结束时自己写入(见下文"窗口位置"),下次启动时再读回来。未设置时(默认状态,例如全新安装)表示"改用 `dock_corner`" |
+| `green_pulse_on_update` | `true` | 会话保持 `working`(绿灯已常亮)但其记录 `ts` 在两次轮询之间前进时,绿灯短促脉冲约 3 次再恢复常亮(见 [`lamp-semantics.md`](lamp-semantics.md)"灯效增强(v2 polish)"→"绿灯确认脉冲")。只在浮窗挂件上渲染。可通过"Reload config"实时切换 |
+| `entry_pulse` | `true` | 某盏灯的已提交效果从灭变为点亮时给一次简短脉冲;红/黄灯本来就有自己的入场闪烁,实际主要体现在绿灯首次点亮时(见 [`lamp-semantics.md`](lamp-semantics.md)"入场脉冲")。只在浮窗挂件上渲染。可通过"Reload config"实时切换 |
+| `red_escalate_minutes` | `5` | 一个 `waiting`(红)会话无人理会超过这么多分钟后,闪烁升级一级(更亮,`BeaconConfig.Brighten`)——只升级这一级,不会持续加码。`0` = 关闭。基准是挂件自己的"首次观测到该会话进入 waiting"时钟,而不是记录的 `ts`(见 [`lamp-semantics.md`](lamp-semantics.md)"红灯升级"了解原因)。同时应用于浮窗挂件和两种托盘样式。可通过"Reload config"实时切换 |
+| `idle_heartbeat` | `true` | 三盏灯全部处于灭状态时,在三个灯珠上叠加一个非常轻微、缓慢的"存活"呼吸效果,用来分辨"挂件还活着只是没有会话"与"挂件已经卡死/崩溃"(见 [`lamp-semantics.md`](lamp-semantics.md)"空闲心跳")。只在浮窗挂件上渲染——托盘的重绘模型没有持续动画机制。只有当 `border_health_enabled` 判定**至少有一个 source 健康**时(见下文)才会播放——所有 source 都不可达的挂件绝不会显示这个"一切平静"的安心脉冲。可通过"Reload config"实时切换 |
+| `border_health_enabled` | `true` | 外壳边框可达性通道的总开关(见 [`lamp-semantics.md`](lamp-semantics.md)"挂件边框健康度")。为 `false` 时,边框始终显示 `border_color` 的朴素外观,与 source 健康度无关,`idle_heartbeat` 也回退到它旧有的"三盏灯全灭就播放"触发条件,不再受 source 健康度约束——完全退回到这个功能出现之前的行为。可通过"Reload config"实时切换 |
+| `border_health_debounce_failures` | `3` | 判定某个 source"宕机"之前所需的**连续**轮询失败次数(去抖动,单次抖动绝不会翻转边框)。恢复永远是立即生效——下一次轮询一旦成功就立刻清除宕机状态,与这个值无关。会被限制在 `>=1` |
+| `border_degraded_color` | `"#5B7A99"` | 至少一个已启用 source 宕机、但至少还有一个正常时(`Degraded`)的边框颜色——边框会在 `border_color` 和这个十六进制值之间脉动。刻意选用中性的石板蓝,而非红/黄色调,这样绝不会被误认成红(`waiting`)或黄(`bg_done`)灯 |
+| `border_blackout_color` | `"#C9CDD3"` | 所有已启用 source 全部宕机时(`Blackout`)的边框颜色——边框会在一个近黑的中性色调和这个十六进制值之间脉动,频率比 degraded 更快。同样刻意选用中性的浅灰/银色调,而非红/黄色调,理由与上面一致 |
 | `colors.red` | `"#E74C3C"` | 红灯的十六进制颜色(`waiting` 时点亮) |
 | `colors.amber` | `"#F39C12"` | 黄灯的十六进制颜色(`bg_done` 时点亮) |
 | `colors.green` | `"#2ECC71"` | 绿灯的十六进制颜色(`working` 时点亮) |

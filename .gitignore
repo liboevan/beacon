@@ -9,6 +9,10 @@ sessions/
 *.log
 /tmp/
 
+# Python bytecode cache for serve/beacon_serve.py -- never source
+__pycache__/
+*.pyc
+
 # .NET build output for windows/beacon-widget -- source + csproj are
 # tracked, compiled binaries are not.
 windows/beacon-widget/bin/

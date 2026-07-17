@@ -163,7 +163,7 @@ internal static class VirtualDesktopPin
 
     // ---- Shared debug log ----
 
-    // Same file the hook already writes to (see hook/beacon-hook.ps1's
+    // Same file the hook already writes to (see adapters/claude/hook.ps1's
     // Write-BeaconDebugLog and docs/event-schema.md's "Hook variant parity"
     // table, "Debug log" row) -- appended in
     // the identical "HH:mm:ss | <line>" format, so a pin failure shows up

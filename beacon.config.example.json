@@ -21,6 +21,60 @@
     "toast": "red | all | off"
   },
 
+  // ---- Lamp effects (v2 polish -- see docs/lamp-semantics.md) ----
+
+  // Green-pulse: pulse the green lamp ~3x when a session stays "working"
+  // but its record advances (a new event landed without changing the lamp
+  // color), then settle back. Floating widget only.
+  "green_pulse_on_update": true,
+
+  // Entry-pulse: one brief pulse when a lamp first turns on (off -> lit).
+  // Mainly visible on green -- red/amber already have their own on-entry
+  // blink.
+  "entry_pulse": true,
+
+  // Minutes a session can stay "waiting" (red) before its blink escalates
+  // one step (brighter). 0 = disabled.
+  "red_escalate_minutes": 5,
+
+  // Faint, slow "alive" pulse across all 3 dots when every lamp is off, so
+  // you can tell the widget itself is running vs frozen/crashed. Floating
+  // widget only. Only plays when >=1 enabled source is actually healthy AND
+  // no session is active -- see border_health_enabled below: a
+  // fully-unreachable widget never gets this reassuring "all calm" pulse.
+  "idle_heartbeat": true,
+
+  // ---- Widget border health (v2 wrap-up Pass C) ----
+  //
+  // The housing BORDER (the whole-widget frame, not the lamps) is a
+  // separate, aggregate reachability channel: healthy = the plain
+  // border_color above, degraded = >=1 enabled source down but >=1 still
+  // up (a slow neutral-tone pulse), blackout = every enabled source down
+  // (a faster neutral-tone pulse, an attention state). Deliberately never
+  // reuses the red/amber lamp hues, so it can never be confused with a
+  // red (waiting) or amber (bg_done) lamp. In local-dir mode (no `sources`
+  // configured) a local sessions-directory read failure is treated as the
+  // single implicit source going down.
+
+  // Master on/off for the whole border-health feature. false = the border
+  // always shows the plain look above regardless of source health, and
+  // idle_heartbeat falls back to its old "all lamps off" trigger, ungated
+  // by source health -- a full opt-out to the pre-this-feature behavior.
+  "border_health_enabled": true,
+
+  // Consecutive failed polls required before a source is DECLARED down
+  // (debounced, so one blip never flips the border). Recovery is always
+  // immediate on the very next successful poll, regardless of this value.
+  "border_health_debounce_failures": 3,
+
+  // Border color while degraded (>=1 enabled source down, >=1 still up) --
+  // pulses between border_color and this hex.
+  "border_degraded_color": "#5B7A99",
+
+  // Border color while every enabled source is down (blackout) -- pulses
+  // between a near-black tone and this hex.
+  "border_blackout_color": "#C9CDD3",
+
   // ---- Display / window ----
 
   // Housing backplate opacity, 0.0-1.0. 0 = fully transparent (only the
@@ -99,17 +153,48 @@
   "done_blink_seconds": 6,
 
   // Minutes with no update before a session stops counting toward any lamp.
+  // Does NOT apply to a "working" session -- see working_max_minutes below,
+  // its own separate (and much more generous) cutoff.
   "stale_minutes": 15,
 
-  // Minutes with no update before a session's file is deleted.
+  // Minutes with no update before a session's file is deleted. Does NOT
+  // apply to a "working" session -- see working_max_minutes below.
   "drop_minutes": 20,
+
+  // Safety cap for "working" sessions ONLY: a working session's natural
+  // terminator is the hook's Stop event, not a timeout, so it ignores
+  // stale_minutes/drop_minutes above entirely and instead stops counting
+  // toward the lamp / gets its file dropped only after THIS many minutes
+  // with no update -- generous by design, so a long real task stays green
+  // and only a truly-dead hook (crashed, no Stop ever fired) eventually
+  // clears. 0 = never (a working session's file is never age-dropped).
+  "working_max_minutes": 720,
 
   // ---- Toast ----
 
   // Windows toast gating -- read by the hook, not the widget: red = toast
   // only on red/"waiting", all = toast on every state change, off = never
   // toast.
-  "toast": "red"
+  "toast": "red",
+
+  // ---- Multi-source (v2 -- see docs/architecture-v2.md) ----
+
+  // List of { "name", "url", "token", "enabled" } HTTP sources to poll
+  // (GET {url}/sessions, "Authorization: Bearer <token>"), instead of
+  // reading the local sessions directory directly. Empty (default) =
+  // local-dir mode, unchanged from v1. Non-empty = poll every ENABLED
+  // source concurrently (each with its own short timeout), merge sessions
+  // by host+sid across all of them, and tag the context label by
+  // host/source. "name" is a short label shown in the settings menu's
+  // Sources submenu (falls back to the url if omitted). "enabled" (default
+  // true) lets you pause a source -- e.g. the office PC when away -- from
+  // that same submenu without deleting its entry; a disabled source is
+  // never polled at all (zero requests). A source that fails/times out
+  // this tick contributes zero sessions this tick (never stale data shown
+  // as live) without affecting any other source. Example (beacon-serve
+  // running on this same machine):
+  // "sources": [ { "name": "this-pc", "url": "http://127.0.0.1:7691", "token": "<paste the token beacon-serve printed>", "enabled": true } ]
+  "sources": []
 
   // ---- Window position (auto-managed, not for hand-editing) ----
   //

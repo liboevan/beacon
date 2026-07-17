@@ -29,22 +29,35 @@ public static class LampReducer
 {
     private const int LabelMaxLen = 60;
 
-    public static LampResult Reduce(IReadOnlyList<SessionRecord> sessions, DateTimeOffset now, BeaconConfig cfg)
+    // tagHostSource: when true, ContextLabel is prefixed with "[host/source]"
+    // (e.g. "[NUC/claude] nikita — traffic-light widget") -- used by the
+    // multi-source HTTP consumer (MainWindow.PollAsync, when `sources` is
+    // configured) so a label makes sense once sessions can come from more
+    // than one machine/tool, per docs/architecture-v2.md "单行上下文标签按
+    // host/source 打标签". False (the default, and always the case for the
+    // single-host local-dir mode) preserves the exact v1 "who — task" label
+    // shape.
+    public static LampResult Reduce(IReadOnlyList<SessionRecord> sessions, DateTimeOffset now, BeaconConfig cfg, bool tagHostSource = false)
     {
         var nowSec = now.ToUnixTimeSeconds();
 
         // Sessions that haven't updated in stale_minutes are treated as
-        // abandoned and don't count toward any lamp.
+        // abandoned and don't count toward any lamp. State-aware (see
+        // Staleness.cs): a "working" session ignores stale_minutes entirely
+        // and instead uses cfg.WorkingMaxMinutes -- its natural terminator is
+        // the hook's Stop event, not a timeout, so a long real task must not
+        // silently stop lighting green just because no sub-event landed
+        // within stale_minutes.
         var active = new List<(SessionRecord Rec, long AgeSec)>();
         foreach (var s in sessions)
         {
             var ageSec = Math.Max(0, nowSec - s.Ts);
-            if (ageSec / 60.0 >= cfg.StaleMinutes) continue;
+            if (Staleness.IsPastCutoff(s, ageSec / 60.0, cfg.StaleMinutes, cfg)) continue;
             active.Add((s, ageSec));
         }
 
         // RED lamp -- blink when >=1 session is "waiting" (the hook's state
-        // name for "needs you" -- see hook/beacon-hook.sh). Physical
+        // name for "needs you" -- see adapters/claude/hook.sh). Physical
         // position and triggering state are both unchanged by the
         // color-semantics swap below.
         SessionRecord? waitingPick = null;
@@ -103,9 +116,9 @@ public static class LampReducer
         // not lamp-position order -- deliberately independent of which
         // physical lamp each state now lights.
         var label = "";
-        if (red == LampEffect.Blink && waitingPick is not null) label = FormatLabel(waitingPick);
-        else if (amber != LampEffect.Off && bgDonePick is not null) label = FormatLabel(bgDonePick);
-        else if (green == LampEffect.Solid && workingPick is not null) label = FormatLabel(workingPick);
+        if (red == LampEffect.Blink && waitingPick is not null) label = FormatLabel(waitingPick, tagHostSource);
+        else if (amber != LampEffect.Off && bgDonePick is not null) label = FormatLabel(bgDonePick, tagHostSource);
+        else if (green == LampEffect.Solid && workingPick is not null) label = FormatLabel(workingPick, tagHostSource);
 
         return new LampResult { Red = red, Amber = amber, Green = green, ContextLabel = label };
     }
@@ -113,11 +126,17 @@ public static class LampReducer
     private static bool IsState(SessionRecord rec, string state) =>
         string.Equals(rec.State, state, StringComparison.OrdinalIgnoreCase);
 
-    private static string FormatLabel(SessionRecord s)
+    private static string FormatLabel(SessionRecord s, bool tagHostSource)
     {
         var who = string.IsNullOrWhiteSpace(s.Who) ? "session" : s.Who;
         var task = string.IsNullOrWhiteSpace(s.Task) ? "" : s.Task;
         var label = task.Length > 0 ? $"{who} — {task}" : who;
+        if (tagHostSource)
+        {
+            var host = string.IsNullOrWhiteSpace(s.Host) ? "?" : s.Host;
+            var source = string.IsNullOrWhiteSpace(s.Source) ? "?" : s.Source;
+            label = $"[{host}/{source}] {label}";
+        }
         if (label.Length > LabelMaxLen) label = label[..(LabelMaxLen - 1)] + "…";
         return label;
     }
