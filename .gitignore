@@ -1,0 +1,26 @@
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+
+# Local test artifacts -- never commit real session state or logs
+sessions/
+*.log
+/tmp/
+
+# .NET build output for windows/beacon-widget -- source + csproj are
+# tracked, compiled binaries are not.
+windows/beacon-widget/bin/
+windows/beacon-widget/obj/
+
+# Containerized-build output (see windows/beacon-widget/Dockerfile +
+# build-widget.sh) -- the published exe is a build artifact, not source.
+windows/beacon-widget/publish/
+
+# A locally-deployed, user-edited config should not be tracked back into the
+# repo (the repo ships beacon.config.example.json as the template only).
+beacon.config.json
+
+# Settings.json backups if ever generated next to this repo by hand
+*.beacon-backup-*

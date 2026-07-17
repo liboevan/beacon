@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Declares beacon-widget.exe as Per-Monitor-V2 DPI aware. Without an explicit
+  manifest, Windows falls back to system-DPI-aware (or unaware) behavior for
+  a WPF app, which bitmap-stretches the whole rendered window to match the
+  actual monitor scale instead of letting WPF render natively at that scale.
+  The visual symptom is a soft/blurry render at any scale other than the one
+  the process assumed at startup, and, combined with borderless,
+  SizeToContent windows like this one, rounding in that bitmap stretch is
+  what produces the reported lamp-overlap at higher scale factors (e.g.
+  125%/150%). PerMonitorV2 makes WPF compute layout against the monitor's
+  real DPI directly, so the 3-lamp row renders crisp and correctly spaced at
+  any scale factor, and re-layouts correctly if dragged to a monitor with a
+  different scale.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>

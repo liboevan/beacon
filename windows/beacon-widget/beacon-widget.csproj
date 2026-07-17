@@ -1,0 +1,62 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Beacon widget: compiled C# WPF app — see docs/install.md "Build/install
+    design decisions" for the rationale. Built either way docs/install.md
+    documents:
+      - Primary: containerized, self-contained, single-file win-x64 publish
+        (see ../Dockerfile + ../../build-widget.sh) — requires no local
+        .NET SDK to build and no local .NET runtime to run.
+      - Fallback: local `dotnet build`, framework-dependent — requires the
+        .NET 8 SDK (build) and Desktop Runtime (run) on the machine.
+    Self-contained/single-file/RID are driven entirely by publish args
+    (see the Dockerfile), not baked in here, so the local `dotnet build`
+    fallback stays a plain framework-dependent build.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>beacon-widget</AssemblyName>
+    <RootNamespace>Beacon</RootNamespace>
+    <!--
+      App icon (taskbar/Alt-Tab/exe icon). Baked into the published exe via
+      this MSBuild property — the WPF window itself also sets its Icon
+      property from the same file at runtime (see MainWindow.cs), so the
+      title bar / Alt-Tab thumbnail matches too, not just the exe's file
+      icon in Explorer.
+    -->
+    <ApplicationIcon>beacon.ico</ApplicationIcon>
+    <!--
+      InvariantGlobalization stays off: enabling it strips the culture data
+      WPF needs to open ANY ContextMenu/Popup/ToolTip, so any right-click
+      would throw XamlParseException: Cannot find non-neutral culture
+      related to 'en-us'. Left disabled globally (rather than special-cased
+      per-window) because the widget opens several popups (right-click
+      settings menu on both the floating widget and the tray icon, hover
+      tooltip) — it needs to hold for all of them, not just one.
+    -->
+    <!--
+      Per-Monitor-V2 DPI awareness (see app.manifest). Without this, Windows
+      bitmap-stretches the whole rendered window to the monitor's actual
+      scale instead of letting WPF render natively at it, which is what
+      causes a soft/blurry render (and, combined with rounding in that
+      stretch, lamp misalignment) at any scale other than 100%.
+    -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <!--
+    Embed beacon.ico as a WPF resource too (not just ApplicationIcon above),
+    so MainWindow can load it at runtime via a pack:// URI for the WPF
+    Window.Icon property (title bar / Alt-Tab / taskbar thumbnail for the
+    live window) — ApplicationIcon alone only sets the exe file's own icon
+    resource (what Explorer shows for beacon-widget.exe itself).
+  -->
+  <ItemGroup>
+    <Resource Include="beacon.ico" />
+  </ItemGroup>
+
+</Project>

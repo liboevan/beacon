@@ -1,0 +1,124 @@
+// Beacon config template -- every key below is present at its real default,
+// with a one-line comment explaining what it does and its allowed values.
+// `//` comments and trailing commas are both fine in this file (and in your
+// live config.json) -- the widget's loader tolerates them.
+//
+// Copy this file to %USERPROFILE%\.beacon\config.json and edit. All keys are
+// optional -- delete anything you don't want to override and the widget
+// falls back to the default shown here. A first-run widget also writes this
+// exact template to that path automatically if no config.json exists yet.
+{
+  // Quick reference for the string-enum keys below -- a real JSON field
+  // (not just a comment) so it survives the widget's own read-modify-write
+  // rewrites (see BeaconConfig.MutateConfigFile) and stays visible in any
+  // JSON viewer even after the `//` comments in this file are stripped by
+  // that rewrite. Purely informational -- the loader ignores this key.
+  "_options": {
+    "mode": "floating | tray | both",
+    "tray_style": "combined | separate",
+    "off_style": "neutral | tinted",
+    "working_effect": "solid | pulse",
+    "toast": "red | all | off"
+  },
+
+  // ---- Display / window ----
+
+  // Housing backplate opacity, 0.0-1.0. 0 = fully transparent (only the
+  // border outline + solid lamps visible), 1 = opaque backplate. The 3 lamp
+  // dots always stay fully opaque regardless of this value.
+  "background_opacity": 1.0,
+
+  // Housing border stroke width in DIPs. 0 = no border. Renders even at
+  // background_opacity 0, so the lamp cluster keeps a defined outline.
+  "border_thickness": 2.0,
+
+  // Housing border stroke color (hex).
+  "border_color": "#33383F",
+
+  // First-run dock corner for the floating widget: top-right | top-left |
+  // bottom-right | bottom-left. Only used until the widget is dragged for
+  // the first time -- after that, window_x/window_y (bottom of this file)
+  // take over.
+  "dock_corner": "top-right",
+
+  // Pin the floating widget so it follows you across every Windows virtual
+  // desktop, instead of only the one it was created on. Best-effort -- a
+  // failure here never blocks startup or crashes the widget.
+  "pin_all_desktops": true,
+
+  // ---- Lamps / color ----
+
+  // Lamp hex colors, named after the physical lamp they paint (not the
+  // session state that lights it): red lights on "waiting" (needs input),
+  // amber lights on "bg_done" (background completion), green lights on
+  // "working" (running). "off" is the flat color for any lamp in its off
+  // position when off_style is "neutral" (see below).
+  "colors": {
+    "red": "#E74C3C",
+    "amber": "#F39C12",
+    "green": "#2ECC71",
+    "off": "#3A3A3A"
+  },
+
+  // Off-lamp look: neutral = flat colors.off for every off lamp, tinted = a
+  // darkened version of the lamp's own lit color (traffic-light-style
+  // unlit lens).
+  "off_style": "tinted",
+
+  // How the green ("working") lamp renders while lit, on the floating
+  // widget only: solid | pulse (a slow breathing fade). The tray icon's
+  // mini-lamp always renders green flat regardless.
+  "working_effect": "solid",
+
+  // ---- Tray ----
+
+  // Which surface(s) render: floating | tray | both. Live-switchable from
+  // the settings menu.
+  "mode": "both",
+
+  // Tray icon style, only relevant when mode is tray or both: combined =
+  // one mini 3-lamp tray icon, separate = 3 independent full-size
+  // single-lamp tray icons. Live-switchable from the settings menu.
+  "tray_style": "combined",
+
+  // ---- Timing / lifecycle ----
+
+  // How often (ms) the widget re-scans the sessions directory.
+  "poll_interval_ms": 1500,
+
+  // On/off toggle period (ms) for a blinking lamp.
+  "blink_interval_ms": 500,
+
+  // Minimum time (ms) a raw lamp value must hold before it's displayed, so a
+  // single noisy sample can't flicker a lamp.
+  "debounce_ms": 1200,
+
+  // How long (seconds) amber blinks right when a session enters "bg_done",
+  // before settling to solid (indefinitely, until the session leaves
+  // bg_done or goes stale).
+  "done_blink_seconds": 6,
+
+  // Minutes with no update before a session stops counting toward any lamp.
+  "stale_minutes": 15,
+
+  // Minutes with no update before a session's file is deleted.
+  "drop_minutes": 20,
+
+  // ---- Toast ----
+
+  // Windows toast gating -- read by the hook, not the widget: red = toast
+  // only on red/"waiting", all = toast on every state change, off = never
+  // toast.
+  "toast": "red"
+
+  // ---- Window position (auto-managed, not for hand-editing) ----
+  //
+  // "window_x" and "window_y": the floating widget's last dragged screen
+  // position. The widget writes these itself on drag-end and reads them
+  // back on next launch. Unset (as in this template) means "use
+  // dock_corner instead" (see above). Not meant to be hand-edited, though
+  // nothing stops you -- uncomment and set both to hand-pin a starting
+  // position:
+  // "window_x": 100,
+  // "window_y": 100
+}
