@@ -67,7 +67,7 @@ with open(path) as f:
 hooks = cfg.get("hooks", {})
 removed_any = False
 
-for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse"):
+for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse", "SessionEnd"):
     groups = hooks.get(event)
     if not isinstance(groups, list):
         continue

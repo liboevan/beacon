@@ -24,9 +24,10 @@
   name -- see docs/architecture-v2.md).
 
   Bound to UserPromptSubmit / Notification / Stop / SubagentStart /
-  SubagentStop / PreToolUse / PostToolUse -- the same seven events hook.sh
-  handles (the last two are the v2 wrap-up Pass B keep-alive -- see "touch"
-  in the $opMap below).
+  SubagentStop / PreToolUse / PostToolUse / SessionEnd -- the same eight
+  events hook.sh handles (the middle two of those are the v2 wrap-up Pass B
+  keep-alive -- see "touch" in the $opMap below; SessionEnd is the
+  session-close zombie fix -- see "session_end" in the shared lib).
 
   NEVER-RAISE CONTRACT: every step is best-effort. All file writes and the
   whole JSON parse/merge/write path are wrapped in try/catch; the script
@@ -62,11 +63,14 @@ try {
 
     $eventName = [string]$payload.hook_event_name
 
-    # Claude Code's 7 hook events -> the shared lib's ops. PreToolUse/
+    # Claude Code's 8 hook events -> the shared lib's ops. PreToolUse/
     # PostToolUse both map to the generic "touch" keep-alive op (v2 wrap-up
     # Pass B -- see adapters/_lib/beacon-adapter.ps1's own "touch" case and
     # adapters/claude/README.md "Keep-alive"): re-stamps `ts` on whatever
-    # state is already on file, never fabricates a transition.
+    # state is already on file, never fabricates a transition. SessionEnd
+    # maps to "session_end" -- the closed-session zombie fix: deletes the
+    # sid file and its bookkeeping so a closed session contributes to no
+    # lamp at all.
     $opMap = @{
         "UserPromptSubmit" = "turn_start"
         "Notification"     = "notify"
@@ -75,6 +79,7 @@ try {
         "SubagentStop"      = "subagent_stop"
         "PreToolUse"        = "touch"
         "PostToolUse"       = "touch"
+        "SessionEnd"        = "session_end"
     }
     if (-not $opMap.ContainsKey($eventName)) { exit 0 }
     $op = $opMap[$eventName]

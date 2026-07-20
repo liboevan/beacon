@@ -26,9 +26,10 @@ process runs — this is the "flag" that selects which hook variant and which
 | **Native Windows** | Windows directly, no WSL | `adapters/claude/hook.ps1` (PowerShell) | Windows' `%USERPROFILE%\.claude\settings.json` | local `%USERPROFILE%\.beacon\sessions\` |
 
 Both hook variants share the exact same per-session JSON contract, the same
-7-event state machine (`UserPromptSubmit` / `Notification` / `Stop` /
-`SubagentStart` / `SubagentStop` / `PreToolUse` / `PostToolUse` — the last
-two are the v2 wrap-up Pass B keep-alive events), and the same `who`/`task`
+8-event state machine (`UserPromptSubmit` / `Notification` / `Stop` /
+`SubagentStart` / `SubagentStop` / `PreToolUse` / `PostToolUse` /
+`SessionEnd` — the middle two are the v2 wrap-up Pass B keep-alive events,
+and `SessionEnd` is the closed-session zombie fix), and the same `who`/`task`
 logic and toast gating (see [`event-schema.en.md`](event-schema.en.md)) — they're two
 implementations of one behavior, not two different features. The widget
 (`windows/beacon-widget/`) doesn't know or care which topology wrote a given
@@ -97,6 +98,9 @@ below).
     ],
     "PostToolUse": [
       { "hooks": [ { "type": "command", "command": "/path/to/beacon/adapters/claude/hook.sh" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "/path/to/beacon/adapters/claude/hook.sh" } ] }
     ]
   }
 }
@@ -104,9 +108,12 @@ below).
 
 `PreToolUse`/`PostToolUse` are the v2 wrap-up Pass B keep-alive bindings --
 they only re-stamp `ts`, never fire a toast (see
-[`event-schema.en.md`](event-schema.en.md) "Hook events consumed"). (Use the
-absolute path to `adapters/claude/hook.sh` wherever you've cloned this
-repo.) Restart/reload your Claude Code session(s) to pick up the binding.
+[`event-schema.en.md`](event-schema.en.md) "Hook events consumed").
+`SessionEnd` is the closed-session zombie fix -- it deletes that session's
+sid file so a closed session never lingers lit; also never fires a toast.
+(Use the absolute path to `adapters/claude/hook.sh` wherever you've cloned
+this repo.) Restart/reload your Claude Code session(s) to pick up the
+binding.
 
 If you already have another hook that fires notifications/toasts bound on
 any of these events, remove that command entry once you've confirmed
@@ -125,7 +132,7 @@ installing to `$BEACON_HOME` first and binding that copy — see "Producer
 install" below). This creates `~/.claude` (and an empty `settings.json`) if
 missing, backs up any existing `~/.claude/settings.json` (timestamped
 `.beacon-backup-<ts>` copy next to it), then **merges** a new hook-group
-binding `adapters/claude/hook.sh` (absolute path) onto all 7 events (including the v2 wrap-up Pass B PreToolUse/PostToolUse keep-alive events -- see event-schema.en.md), the same
+binding `adapters/claude/hook.sh` (absolute path) onto all 8 events (including the v2 wrap-up Pass B PreToolUse/PostToolUse keep-alive events and the SessionEnd closed-session zombie fix -- see event-schema.en.md), the same
 way the manual paste-in does. It does **not** clobber any event: any other
 hook already bound there is left completely intact, as is every other
 `settings.json` key. It is idempotent — re-running it detects Beacon's own
@@ -140,7 +147,7 @@ bash /path/to/beacon/adapters/claude/uninstall.sh --dev
 ```
 
 Backs up `settings.json` first, then removes *only* Beacon's command entries
-from those 7 events (everything else — any other hooks, other
+from those 8 events (everything else — any other hooks, other
 keys — is left untouched), and, as a courtesy, best-effort removes the
 Windows login-startup shortcut too (via `powershell.exe` interop — never
 fails the script if interop isn't reachable). Reversible: re-run
@@ -216,7 +223,7 @@ What it does (full detail in the script's own comments):
 1. Validates `adapters/claude/install.sh` exists in this repo (a missing/unknown `<tool>` prints usage + the list of tools available in this repo, non-zero exit).
 2. Copies/refreshes the shared `adapters/_lib/*` into `$BEACON_HOME/bin/adapters/_lib/`.
 3. Copies `adapters/claude/hook.*` (`hook.sh`, `hook.ps1`) into `$BEACON_HOME/bin/adapters/claude/`.
-4. Runs `adapters/claude/install.sh` (with `$BEACON_INSTALLED_ADAPTER_DIR` set to the directory just installed) — retargets the hook binding to the installed path across all 7 events: same merge/backup/idempotent guarantees as the manual paste-in/`--dev` (never clobbers an event, never touches another hook, backs up settings.json, warns without touching an unrelated existing binding), plus one addition: if it detects an *existing* Beacon binding — this repo's own path, the pre-v2 `hook/beacon-hook.sh` path, or a previous install's path — it **replaces** it with the new installed-path binding instead of leaving both in place (which would double-write/double-toast).
+4. Runs `adapters/claude/install.sh` (with `$BEACON_INSTALLED_ADAPTER_DIR` set to the directory just installed) — retargets the hook binding to the installed path across all 8 events: same merge/backup/idempotent guarantees as the manual paste-in/`--dev` (never clobbers an event, never touches another hook, backs up settings.json, warns without touching an unrelated existing binding), plus one addition: if it detects an *existing* Beacon binding — this repo's own path, the pre-v2 `hook/beacon-hook.sh` path, or a previous install's path — it **replaces** it with the new installed-path binding instead of leaving both in place (which would double-write/double-toast).
 
 If this host also runs another agent tool, run `install-adapter.sh <tool>`
 again for that tool — independent of any other tool already installed.
@@ -280,7 +287,7 @@ the actual systemd user instance.
 as a quick way to test/iterate locally (binding straight to the repo path,
 skipping `install-adapter.sh`'s copy step) — this directly carries forward
 the pre-v2 `hook/install.sh`/`hook/uninstall.sh` "dev-iteration quick-bind"
-capability, now covering all 7 events (the old scripts only ever bound 3 —
+capability, now covering all 8 events (the old scripts only ever bound 3 —
 they predated `SubagentStart`/`SubagentStop` being added and were never
 updated; fixed in passing here rather than left as a silent gap). But as
 noted above, `install-serve.sh` + `install-adapter.sh` is the recommended
@@ -320,15 +327,19 @@ you mean to.
     ],
     "PostToolUse": [
       { "hooks": [ { "type": "command", "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\path\\to\\beacon\\adapters\\claude\\hook.ps1\"" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\path\\to\\beacon\\adapters\\claude\\hook.ps1\"" } ] }
     ]
   }
 }
 ```
 
 `PreToolUse`/`PostToolUse` are the v2 wrap-up Pass B keep-alive bindings --
-same rationale as Path A's identical two entries above. (Adjust the path to
-wherever you've cloned this repo.) Restart/reload your Claude Code
-session(s) to pick up the binding. As with Path A, remove any old
+same rationale as Path A's identical two entries above. `SessionEnd` is the
+closed-session zombie fix -- same rationale as Path A's entry above. (Adjust
+the path to wherever you've cloned this repo.) Restart/reload your Claude
+Code session(s) to pick up the binding. As with Path A, remove any old
 notification/toast-firing hook binding on these events once Beacon is
 confirmed working, to avoid double toasts.
 
@@ -342,12 +353,13 @@ Same merge/backup/idempotent guarantees as `adapters/claude/install.sh --dev`
 above, but targets Windows' own `%USERPROFILE%\.claude\settings.json` and
 binds `adapters/claude/hook.ps1` (via the same
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "...\hook.ps1"`
-command shown above) instead, across the same all 7 events (**v2 wrap-up
+command shown above) instead, across the same all 8 events (**v2 wrap-up
 Pass C**: this installer used to only bind the first 3 -- `UserPromptSubmit`
 / `Notification` / `Stop` -- which left a native-Windows Claude install
 without the `PreToolUse`/`PostToolUse` keep-alive fix that
 `adapters/claude/install.sh` already covered; fixed here so both paths bind
-the identical event set `adapters/claude/hook.ps1` itself handles). Same
+the identical event set `adapters/claude/hook.ps1` itself handles;
+`SessionEnd` was added later, alongside the closed-session zombie fix). Same
 existing-binding-detection warning, same "never touches any other key"
 guarantee.
 
@@ -736,6 +748,15 @@ whatever's in config for this one test run). Follow up with:
   ```
   re-stamps `abc123def456.json`'s `ts`, but leaves `state`/`who`/`task`/`msg`
   completely unchanged -- compare `ts` before/after to verify.
+- A `SessionEnd` payload -- the closed-session zombie fix, e.g.:
+  ```bash
+  echo '{"hook_event_name":"SessionEnd","session_id":"abc123def456"}' \
+    | BEACON_TOAST=off bash adapters/claude/hook.sh
+  ```
+  deletes `abc123def456.json` outright (and its bookkeeping file under
+  `${TMPDIR:-/tmp}/claude-beacon/agents/`) -- confirm the sid file is gone
+  afterward. See `tests/run.sh` (`bash tests/run.sh`) for an automated
+  version of this whole sequence, run against an isolated sandbox directory.
 
 ...to see the read-merge-write preserve `task` across all events, and the
 full transition table in [`lamp-semantics.en.md`](lamp-semantics.en.md)
@@ -787,7 +808,7 @@ beacon/
 │   │   ├── beacon-adapter.ps1   PowerShell shared library (function Invoke-BeaconAdapterEvent)
 │   │   └── beacon_adapter_engine.py   the state-machine engine -- sid-file atomic read-merge-write, the working/waiting/bg_done state machine; only understands the normalized envelope, knows nothing about any specific tool
 │   ├── claude/                   the Claude Code adapter
-│   │   ├── hook.sh              WSL side -- translates Claude Code's 7 events into the envelope, the ONLY place Claude-specific quirks live (the `<task-notification>` ignore rule, etc.)
+│   │   ├── hook.sh              WSL side -- translates Claude Code's 8 events into the envelope, the ONLY place Claude-specific quirks live (the `<task-notification>` ignore rule, etc.)
 │   │   ├── hook.ps1             native-Windows side -- full parity with hook.sh
 │   │   ├── install.sh           WSL-side settings.json binding (production mode driven by install-adapter.sh; --dev binds straight to the repo path, NOT auto-run)
 │   │   ├── uninstall.sh         reverses it
@@ -803,6 +824,9 @@ beacon/
 │   ├── uninstall-serve.sh        reverses install-serve.sh: stops+removes the systemd unit, removes beacon-serve's runtime copy; leaves sessions/ and token by default, --purge removes those too
 │   ├── uninstall-adapter.sh <tool>  reverses install-adapter.sh <tool>: runs adapters/<tool>/uninstall.sh to unbind, then removes that runtime copy (leaves the shared adapters/_lib/ in place)
 │   └── uninstall-producer.sh     thin wrapper = uninstall-adapter.sh claude + uninstall-serve.sh
+├── tests/                         adapter regression test harness (bash + python3, Linux/WSL only) -- drives the REAL adapters/claude/hook.sh with synthetic payloads into an isolated sandbox (mktemp sessions dir + mktemp TMPDIR, never the real ~/.beacon/sessions), asserts the resulting sid-file JSON; run: `bash tests/run.sh`
+│   ├── run.sh                    entry point -- PASS/FAIL summary, non-zero exit on any failure
+│   └── assert_sid.py             helper: reads one sid-file JSON record and asserts key=val expectations
 └── windows/
     ├── beacon-widget/             the widget: compiled C# WPF app (source, not binaries)
     │   ├── beacon-widget.csproj  ApplicationIcon + embedded beacon.ico resource + ApplicationManifest

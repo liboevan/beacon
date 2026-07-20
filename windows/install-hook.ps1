@@ -8,32 +8,35 @@
   want Beacon's per-session status hook wired up.
 
   MERGES Beacon's UserPromptSubmit / Notification / Stop / SubagentStart /
-  SubagentStop / PreToolUse / PostToolUse hook binding into
+  SubagentStop / PreToolUse / PostToolUse / SessionEnd hook binding into
   %USERPROFILE%\.claude\settings.json -- mirrors adapters/claude/install.sh's
   merge behavior exactly (same guarantees: never clobbers the event,
   preserves any other hook already bound there, idempotent, backs up first),
   but targets Windows' own settings.json and binds
-  ..\adapters\claude\hook.ps1 instead of adapters\claude\hook.sh. All 7
+  ..\adapters\claude\hook.ps1 instead of adapters\claude\hook.sh. All 8
   events are the same set adapters/claude/hook.ps1 itself handles -- the
-  last two (PreToolUse/PostToolUse) are the v2 wrap-up Pass B keep-alive
+  middle two (PreToolUse/PostToolUse) are the v2 wrap-up Pass B keep-alive
   (see hook.ps1's $opMap "touch" mapping and adapters/claude/README.md
-  "Keep-alive"); this installer used to bind only the first 3, which left a
-  native-Windows Claude install without the keep-alive fix that
-  adapters/claude/install.sh already covers via its own --dev bind.
+  "Keep-alive"); SessionEnd is the closed-session zombie fix (see hook.ps1's
+  $opMap "session_end" mapping) -- fires when a Claude Code session
+  closes/exits, deleting that session's sid file. This installer used to
+  bind only the first 3, which left a native-Windows Claude install without
+  the keep-alive fix that adapters/claude/install.sh already covers via its
+  own --dev bind.
 
   What it does:
     1. Creates %USERPROFILE%\.claude (and, if missing, treats settings.json
        as empty) so a first-ever run has somewhere to write to.
     2. Backs up settings.json to settings.json.beacon-backup-<ts> -- only if
        the file already existed.
-    3. For each of the 7 events above: APPENDS a new hook-group command
+    3. For each of the 8 events above: APPENDS a new hook-group command
          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<...\hook\beacon-hook.ps1>"
        UNLESS a command referencing that script's path is already bound on
        that event (idempotent -- no duplicate entries). Every pre-existing
        hook group/command, and every other settings.json key, is left
        completely untouched.
     4. Warns (does not touch) if any other existing (non-Beacon) hook
-       binding is found on any of those 7 events.
+       binding is found on any of those 8 events.
 
 .NOTES
   Run manually with:
@@ -102,7 +105,7 @@ $hooksHash = if ($cfg.ContainsKey("hooks")) { ConvertTo-BeaconHashtable $cfg["ho
 
 $warned = @()
 
-foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse")) {
+foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse", "SessionEnd")) {
     $groups = @()
     if ($hooksHash.ContainsKey($eventName) -and $hooksHash[$eventName]) {
         $groups = @($hooksHash[$eventName])

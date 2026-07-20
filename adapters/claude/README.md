@@ -1,6 +1,6 @@
 # Claude Code adapter
 
-The Beacon adapter for Claude Code. Maps Claude Code's 5 hook events onto
+The Beacon adapter for Claude Code. Maps Claude Code's 8 hook events onto
 the shared, tool-agnostic state machine in `adapters/_lib/` (see
 `adapters/_lib/beacon-adapter.sh`'s header for the normalized envelope
 contract, and `docs/lamp-semantics.md` for the full working/waiting/bg_done
@@ -24,10 +24,40 @@ Two variants, same behavior:
 | `SubagentStop` | `subagent_stop` | Removes it; `bg_done` if that was the last one and the main turn already ended. |
 | `PreToolUse` | `touch` | Keep-alive (v2 wrap-up Pass B). Re-stamps `ts` on the session's existing record without changing state or any other field. |
 | `PostToolUse` | `touch` | Same as `PreToolUse` -- both are bound so `ts` is refreshed both right before and right after each tool call. |
+| `SessionEnd` | `session_end` | Closed-session zombie fix. Deletes the sid file and this session's private bookkeeping so a closed session contributes to no lamp at all -- see "SessionEnd (session close)" below. |
 
 Any other `hook_event_name` is silently ignored (never-raise contract --
 matches the pre-refactor hook, which only ever branched on the original five
 lifecycle events).
+
+## `reason`: why a `waiting` session is red
+
+`Notification` and `Stop` are the only two events that ever write `waiting`,
+and each writes a `reason` alongside it so the widget (a documented future
+consumer -- see `docs/event-schema.md` "reason") can eventually distinguish
+them: a genuine mid-turn permission/input ask (`Notification` while
+`main_turn == working`) writes `reason="permission"`; a routine "the turn
+just ended, your move" (`Stop` with nothing left running, or an idle
+`Notification` after the turn already ended) writes
+`reason="phase_done"`. Every other event that writes `working`/`bg_done`
+clears `reason` back to `""` -- it only ever qualifies `waiting`. See
+`docs/event-schema.md` "The per-session sid file (the contract)" for the
+full field reference.
+
+## `SessionEnd` (session close)
+
+Claude Code fires `SessionEnd` when a session closes or exits -- normal
+completion, the user closing the terminal, or the process being killed.
+Without this binding, a session killed mid-turn stayed `working` (green)
+until the widget's `working_max_minutes` safety cap (default 12h), and a
+closed `waiting`/`bg_done` session lingered until it went stale/was dropped
+-- a "closed session stays lit" zombie. `session_end` fixes this by deleting
+that session's sid file immediately (and this adapter's own private
+per-session bookkeeping file -- `main_turn`/active-subagent-set -- under
+`${TMPDIR}/claude-beacon/agents/<sid>.json` plus its `.lock` file), so a
+closed session contributes to no lamp on the very next widget poll. Silent
+no-op if the sid file/bookkeeping is already gone (e.g. already dropped by
+the widget's own stale/drop cutoff). Never toasts.
 
 ## Keep-alive (`touch`, v2 wrap-up Pass B)
 
@@ -69,7 +99,7 @@ and the widget side of this same fix (`working_max_minutes`) in
   carry a `message` -- not in the shared lib, which has no tool-specific
   wording baked in.
 - **The `ts`-restamp-on-every-write fact.** Every sid-file write (from any
-  of the 7 events) restamps `ts` to "now" -- there's no event that updates
+  of the 8 events) restamps `ts` to "now" -- there's no event that updates
   state/msg/task without also bumping `ts`. This matters for the widget's
   staleness math (`stale_minutes`/`drop_minutes`): a "waiting"/"bg_done"
   session that's genuinely abandoned (no events firing) is meant to

@@ -32,12 +32,13 @@ Claude Code (WSL)                              Windows
 │ (UserPromptSubmit /      │ ─────────────────► │ beacon-widget.exe        │
 │  Notification / Stop /   │  one file per sid  │ (WPF, polls every 1-2s,  │
 │  SubagentStart/Stop /    │                    │  reduces to 3 lamps)     │
-│  PreToolUse/PostToolUse) │                    │                          │
+│  PreToolUse/PostToolUse/ │                    │                          │
+│  SessionEnd)             │                    │                          │
 └─────────────────────────┘                    └──────────────────────────┘
 Claude Code (native Windows)                   Windows (same box)
 ┌─────────────────────────┐                    ┌──────────────────────────┐
 │ adapters/claude/hook.ps1 │  writes JSON file  │ windows/beacon-widget/   │
-│ (same 7 events)          │ ─────────────────► │ beacon-widget.exe        │
+│ (same 8 events)          │ ─────────────────► │ beacon-widget.exe        │
 │                          │  one file per sid  │ (same file, same         │
 └─────────────────────────┘                    │  directory)              │
         │                                       └──────────────────────────┘
@@ -46,12 +47,14 @@ Claude Code (native Windows)                   Windows (same box)
 
 - **`adapters/claude/hook.sh`** — the WSL hook. Bound to Claude Code's
   `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStart`,
-  `SubagentStop`, `PreToolUse`, and `PostToolUse` hooks (the last two are the
-  v2 wrap-up Pass B keep-alive -- see the `touch` row in "Hook events
-  consumed" below). On every event it read-merge-writes that session's
-  status file, then optionally fires a Windows toast via `powershell.exe`
+  `SubagentStop`, `PreToolUse`, `PostToolUse`, and `SessionEnd` hooks
+  (`PreToolUse`/`PostToolUse` are the v2 wrap-up Pass B keep-alive -- see the
+  `touch` row in "Hook events consumed" below; `SessionEnd` is the
+  closed-session zombie fix -- see the `session_end` row). On every event it
+  read-merge-writes that session's status file (or, for `SessionEnd`,
+  deletes it), then optionally fires a Windows toast via `powershell.exe`
   interop.
-- **`adapters/claude/hook.ps1`** — the native-Windows hook. Same seven
+- **`adapters/claude/hook.ps1`** — the native-Windows hook. Same eight
   events, same read-merge-write logic, same toast gating — just running
   directly in PowerShell with no WSL/interop step, since Claude Code and the
   toast APIs are already on the same box. See "Hook variant parity" below for
@@ -69,18 +72,19 @@ topologies" for which hook variant and `settings.json` to bind for each case.
 ## Hook events consumed
 
 The hook (`adapters/claude/hook.sh` for WSL, `adapters/claude/hook.ps1` for
-native-Windows — see "Hook variant parity" below) is bound to seven Claude
+native-Windows — see "Hook variant parity" below) is bound to eight Claude
 Code hook events:
 
 | Event | Fields the hook reads | Used for |
 |-------|------------------------|----------|
-| `UserPromptSubmit` | `hook_event_name`, `session_id`, `cwd`, `agent_type`, `prompt` | Starts a turn: `main_turn = working`, `state = working`, `task` set from the first ~40 chars of `prompt` |
-| `Notification` | `hook_event_name`, `session_id`, `cwd`, `agent_type`, `message` | `state = working` if a subagent is still active, else `waiting` (needs you) — mirrors `Stop`'s count check |
-| `Stop` | `hook_event_name`, `session_id`, `cwd`, `agent_type`, `last_assistant_message` | Ends a turn: `main_turn = ended`; `state = working` if a subagent is still active, else `waiting`. `msg` set from a ~110-char snippet of `last_assistant_message` |
-| `SubagentStart` | `hook_event_name`, `session_id`, `agent_id` | Adds `agent_id` to the active-subagent set for that main session; `state = working` |
-| `SubagentStop` | `hook_event_name`, `session_id`, `agent_id`, `exit_reason` | Removes `agent_id` from the active-subagent set; `state = bg_done` if that drains the set to 0 while the main turn has ended, else `working` |
-| `PreToolUse` | `hook_event_name`, `session_id` | **Keep-alive (v2 wrap-up Pass B)**: the shared engine's `touch` op — re-stamps `ts` only, leaving `state` and every other field untouched. Silently skipped if this sid has no record file yet (shouldn't normally happen -- `turn_start` should already have written one) |
+| `UserPromptSubmit` | `hook_event_name`, `session_id`, `cwd`, `agent_type`, `prompt` | Starts a turn: `main_turn = working`, `state = working`, `reason` cleared, `task` set from the first ~40 chars of `prompt` |
+| `Notification` | `hook_event_name`, `session_id`, `cwd`, `agent_type`, `message` | `state = working` if a subagent is still active, else `waiting` (needs you) — mirrors `Stop`'s count check. When it writes `waiting`, also sets `reason` — `"permission"` if this is a genuine mid-turn ask (`main_turn == working`), else `"phase_done"` (an idle nudge after the turn already ended) |
+| `Stop` | `hook_event_name`, `session_id`, `cwd`, `agent_type`, `last_assistant_message` | Ends a turn: `main_turn = ended`; `state = working` if a subagent is still active, else `waiting` with `reason = "phase_done"`. `msg` set from a ~110-char snippet of `last_assistant_message` |
+| `SubagentStart` | `hook_event_name`, `session_id`, `agent_id` | Adds `agent_id` to the active-subagent set for that main session; `state = working`, `reason` cleared |
+| `SubagentStop` | `hook_event_name`, `session_id`, `agent_id`, `exit_reason` | Removes `agent_id` from the active-subagent set; `state = bg_done` if that drains the set to 0 while the main turn has ended, else `working` — either way `reason` cleared |
+| `PreToolUse` | `hook_event_name`, `session_id` | **Keep-alive (v2 wrap-up Pass B)**: the shared engine's `touch` op — re-stamps `ts` only, leaving `state`, `reason`, and every other field untouched. Silently skipped if this sid has no record file yet (shouldn't normally happen -- `turn_start` should already have written one) |
 | `PostToolUse` | `hook_event_name`, `session_id` | Same `touch` op as `PreToolUse` — both are bound so `ts` refreshes both right before and right after each tool call |
+| `SessionEnd` | `hook_event_name`, `session_id` | **Closed-session zombie fix**: the shared engine's `session_end` op — deletes that session's sid file (and its private bookkeeping file, see "Internal hook bookkeeping" below) so a closed session contributes to no lamp. Fires when a Claude Code session closes/exits (normal completion, the terminal closing, or the process being killed). Silent no-op if the sid file is already gone. Never toasts |
 
 `session_id` is always the **main** session's id, even on `SubagentStart`/
 `SubagentStop` — that's how the hook keys its internal per-session
@@ -105,9 +109,10 @@ widget uses — see [`config.en.md`](config.en.md)):
 | `all`          | Toast on both `Notification` and `Stop` |
 | `off`          | Never toast |
 
-`UserPromptSubmit`, `SubagentStart`, `SubagentStop`, `PreToolUse`, and
-`PostToolUse` never toast, at any level — a background-completion toast is a
-plausible future addition, not implemented here.
+`UserPromptSubmit`, `SubagentStart`, `SubagentStop`, `PreToolUse`,
+`PostToolUse`, and `SessionEnd` never toast, at any level — a
+background-completion toast is a plausible future addition, not implemented
+here.
 
 An env var `BEACON_TOAST` (`red`/`all`/`off`) overrides the config file, for
 quick manual testing (see [`install.en.md`](install.en.md) "Manual testing").
@@ -164,6 +169,7 @@ crossed a filesystem boundary) — there's no transport toggle for it.
   "who": "nikita #a1b2",
   "task": "traffic-light widget",
   "state": "working|waiting|bg_done",
+  "reason": "permission|phase_done|",
   "ts": 1737000000,
   "cwd": "/home/dev/projects/myrepo",
   "msg": "optional last-assistant snippet"
@@ -175,11 +181,12 @@ crossed a filesystem boundary) — there's no transport toggle for it.
 | `sid` | Claude Code `session_id` — also the filename (minus `.json`) |
 | `source` | **v2 addition (implemented).** The agent tool that produced this record, defaulting to `"claude"`, overridable via the `BEACON_SOURCE` env var. Written on every `write_sid()`/`Write-BeaconSidFile` call regardless of the `identity` parameter (it's a host-level invariant, not session "identity"). Defaults to `"claude"` on the widget side if absent (see [`architecture-v2.en.md`](architecture-v2.en.md) "v1 → v2 compatibility") |
 | `host` | **v2 addition (implemented).** The machine name that produced this record (`hostname`/`$env:COMPUTERNAME`, falling back to `"unknown"`). Also written on every write. Defaults, on the widget side, to the local machine name (local-dir consumer) or `"localhost"` (HTTP consumer, see [`serve.en.md`](serve.en.md)) if absent |
-| `who` | `agent_type` if the hook payload has one, else the repo basename (`cwd`'s last path segment); a `#<last-4-of-sid>` tiebreaker is appended so two same-agent sessions still read as distinct. Only ever set from a main-session event (`UserPromptSubmit`/`Notification`/`Stop`) — `SubagentStart`/`SubagentStop`/`PreToolUse`/`PostToolUse` never overwrite it |
+| `who` | `agent_type` if the hook payload has one, else the repo basename (`cwd`'s last path segment); a `#<last-4-of-sid>` tiebreaker is appended so two same-agent sessions still read as distinct. **`UserPromptSubmit` is authoritative** — it always (re)writes `who`. `Notification`/`Stop` only *fill it if absent* (never overwrite), so a partial `Notification`/`Stop` payload (missing `agent_type`/`cwd`) can never clobber the identity `UserPromptSubmit` established with a basename/`claude` fallback — but if the first event a session ever sees is a `Notification`/`Stop` (adapter wired mid-session), it still seeds `who` as best-effort. `SubagentStart`/`SubagentStop`/`PreToolUse`/`PostToolUse` never touch it at all |
 | `task` | First ~40 chars of the most recent user prompt (only `UserPromptSubmit` carries `prompt`; every other event preserves whatever `task` was already on file) |
 | `state` | One of `working` / `waiting` / `bg_done` — see [`lamp-semantics.en.md`](lamp-semantics.en.md) for the full transition table. `PreToolUse`/`PostToolUse` (`touch`) only re-stamp `ts`; they never change this field |
+| `reason` | **Adapter-side addition.** Qualifies a `waiting` record only — `"permission"` when the red came from a genuine mid-turn `Notification` (`main_turn == working`, blocked on the user right now regardless of subagent count); `"phase_done"` when it came from `Stop` with nothing left running, or an idle `Notification` firing after the turn already ended. Any non-`waiting` write (`working`/`bg_done`) clears this to `""` — it never carries over from a prior `waiting` record. `touch` leaves it untouched, same as every other field it doesn't own. Written by both hook variants identically. Not yet consumed by the widget (`LampReducer` still only reads `state`) — a documented follow-up is to surface this as a hover-label/effect distinction; out of scope for the adapter-side change that introduced the field |
 | `ts` | Unix seconds of the last write — the widget uses this for age/staleness: `working_max_minutes` for a `working` session, `stale_minutes`/`drop_minutes` for `waiting`/`bg_done` (see [`config.en.md`](config.en.md), [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware staleness"). `PreToolUse`/`PostToolUse` re-stamp this before/after every tool call without touching any other field |
-| `cwd` | Main session's working directory, as reported by the hook payload. Same "only main-session events set this" rule as `who` |
+| `cwd` | Main session's working directory, as reported by the hook payload. Same authoritative-vs-fill rule as `who`: `UserPromptSubmit` always (re)writes it; `Notification`/`Stop` only fill it if absent; subagent/tool events never touch it |
 | `msg` | Optional. Populated on `Stop` with a ~110-char snippet of `last_assistant_message`. Untouched by every other event, so it always reflects the last completed turn |
 
 The hook writes each file via a temp-file-then-`rename` (atomic on the same
@@ -187,6 +194,22 @@ filesystem), so the widget's poll never sees a half-written file — a
 malformed read there is treated as "skip this tick, try again next tick,"
 never a crash. The widget never writes these files, only reads them
 (`SessionRecord.cs`/`SessionStore.cs`).
+
+### `SessionEnd` — deleting the sid file (session-close semantics)
+
+Unlike every other event above, `SessionEnd` never writes the sid file — it
+**deletes** it (and this session's private bookkeeping file under
+`${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json`, plus its `.lock` file on
+the bash side — see "Internal hook bookkeeping" below). This is the fix for
+the "closed session stays lit" zombie: previously, closing/exiting a Claude
+Code session fired no beacon hook at all, so a session killed mid-turn
+stayed `working` (green) until `working_max_minutes` (default 12h), and a
+closed `waiting`/`bg_done` session lingered until it went stale/was dropped
+by the widget's own cutoffs. `SessionEnd` closes that gap at the source: the
+moment a session closes, its sid file is gone, so it contributes to no lamp
+on the widget's very next poll. Best-effort and silent: a missing sid
+file/bookkeeping file (already gone, or never written in the first place) is
+a no-op, not an error — same never-raise contract as every other event.
 
 **Never-raise contract**: every filesystem write, every subprocess call, and
 the whole JSON parse/merge/write path is wrapped so failure is silent. The
@@ -218,6 +241,9 @@ ${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json
 Reads/writes to this file are guarded with an `flock`-based exclusive lock
 (`agents/<sid>.lock`) so a burst of near-simultaneous `SubagentStart`/
 `SubagentStop` invocations can't lose an increment/decrement to a race.
+`SessionEnd` deletes both this file and its `.lock` file (best-effort, silent
+no-op if either is already gone) — see "`SessionEnd` — deleting the sid file"
+above.
 
 Both hooks also append raw per-event debug lines to a shared log:
 `${TMPDIR:-/tmp}/claude-beacon/debug.log` (WSL) /
@@ -227,9 +253,10 @@ received, regardless of whether the sid-file write or toast succeeded.
 ## Hook variant parity
 
 `adapters/claude/hook.sh` (WSL) and `adapters/claude/hook.ps1` (native-Windows) both
-implement the full event set and state machine above — same 7 events, same
-`working`/`waiting`/`bg_done` states, same transition table, same
-`main_turn` + active-subagent-count bookkeeping, same never-raise guarantee.
+implement the full event set and state machine above — same 8 events, same
+`working`/`waiting`/`bg_done` states plus the `reason` qualifier, same
+transition table, same `main_turn` + active-subagent-count bookkeeping, same
+`SessionEnd`-deletes-the-sid-file semantics, same never-raise guarantee.
 A few implementation notes where the Windows-native path necessarily
 differs in mechanism (not behavior):
 
@@ -239,6 +266,7 @@ differs in mechanism (not behavior):
 | Resolves `C:\Users\<user>\...` | Via `cmd.exe`/`powershell.exe`/`wslpath`, cached in `${TMPDIR}/claude-beacon/winprofile.cache` | Uses `$env:USERPROFILE` directly — no cross-OS resolution needed, already on Windows |
 | Writes sid file to | `/mnt/c/Users/<user>/.beacon/sessions/<sid>.json` | `%USERPROFILE%\.beacon\sessions\<sid>.json` — same file, same directory the widget polls |
 | `who` discriminator | `agent_type` or repo basename + `#<last-4-of-sid>` | Identical logic, byte-for-byte same values for the same payload |
+| `SessionEnd` deletes | `os.remove()` (Python engine) on the sid file + `agents/<sid>.json` + `agents/<sid>.lock` | `Remove-Item -Force -ErrorAction SilentlyContinue` on the sid file + `agents/<sid>.json` (no separate lock file — the PowerShell side uses a named `Mutex`, not a lock file, so there's nothing extra to delete) |
 | Per-session bookkeeping (`main_turn` + active-subagent set) | JSON file under `${TMPDIR}/claude-beacon/agents/<sid>.json` | Same shape, same location under `$env:TEMP\claude-beacon\agents\<sid>.json` |
 | Cross-process lock on that bookkeeping file | `flock` on `agents/<sid>.lock` | A named, cross-process `System.Threading.Mutex` (`Global\BeaconAgentState_<sid>`) — the native-Windows equivalent of the same exclusive-lock guarantee |
 | Atomic sid-file write | Temp file + `os.replace` | Temp file + `Move-Item -Force` — same same-filesystem-rename guarantee |

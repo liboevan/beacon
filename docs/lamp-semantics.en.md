@@ -98,6 +98,38 @@ that was still finishing up then completes and drains the last active slot,
 that `SubagentStop` writes `bg_done`, overwriting the `waiting` that was
 there a moment ago.
 
+## `reason`: qualifying *why* a session is `waiting`
+
+A `waiting` (red) session can mean two genuinely different things — a
+mid-turn permission/input prompt the user must answer right now, or a
+routine "the turn just ended, your move" — and the sid file's `reason` field
+(see [`event-schema.en.md`](event-schema.en.md) "reason") distinguishes
+them, adapter-side, purely as a function of *which event wrote this
+`waiting`*:
+
+| Event that wrote `waiting` | `reason` |
+|------------------------------|----------|
+| `Notification` while `main_turn == working` (a genuine mid-turn ask) | `"permission"` |
+| `Stop` with active count == 0 (the turn just ended, nothing running) | `"phase_done"` |
+| `Notification` while `main_turn == ended` and count == 0 (an idle nudge after the turn already finished) | `"phase_done"` |
+
+Every write that decides a non-`waiting` state (`working` or `bg_done` —
+`turn_start`, `subagent_start`, `subagent_stop`, and the `working` branches
+of `notify`/`turn_end`) clears `reason` back to `""` — it never carries over
+from a prior `waiting` record once the session leaves `waiting`. `touch`
+(the `PreToolUse`/`PostToolUse` keep-alive) leaves `reason` completely
+untouched, same as every other field it doesn't own, since it never changes
+`state` either. Both hook variants (`hook.sh`/`hook.ps1`) compute and write
+this identically.
+
+**This is adapter-side only, as of this addition.** The 3-lamp model itself
+is unchanged — `reason` qualifies *which flavor* of red a `waiting` session
+is, it does not add a 4th lamp or change which lamp lights. The widget's own
+`LampReducer` does not yet read this field (a distinct hover-label or visual
+treatment for "permission" vs. "phase_done" red is a documented, plausible
+follow-up — see "Possible future enhancements" below — not implemented
+here).
+
 ## Effects (the widget's side)
 
 `windows/beacon-widget/LampReducer.cs` reduces every session file's `state`
@@ -127,6 +159,13 @@ redraw churn.
 - **Red clears on input**: as soon as you respond, the next
   `UserPromptSubmit` writes `working`, which drops that session out of the
   red pool on the widget's next poll tick.
+- **Any lamp clears on session close**: `SessionEnd` (see
+  [`event-schema.en.md`](event-schema.en.md) "SessionEnd — deleting the sid
+  file") deletes the sid file outright, regardless of which state it was in
+  — a closed session drops out of whichever pool it was contributing to on
+  the widget's very next poll tick, the same way `working`'s
+  `working_max_minutes` cutoff or `waiting`/`bg_done`'s `stale_minutes`
+  eventually would, just immediately instead of on a timer.
 - **Amber persists until new prompt or stale**: no wall-clock decay. A
   `bg_done` session stays solid until it either leaves `bg_done` (a fresh
   `UserPromptSubmit` flips it to `working`) or goes stale (`stale_minutes`,
@@ -807,4 +846,10 @@ a genuine mid-turn ask and background work is still genuinely in progress):
   distinct signal for a failed background subagent (e.g. a dedicated
   red/waiting condition) is a plausible future addition, not implemented
   here.
+- **Widget consumption of `reason`**: the sid file's `reason` field (see
+  "`reason`: qualifying *why* a session is `waiting`" above) is written by
+  both hook variants but not yet read by `LampReducer` — a distinct hover
+  label ("needs a permission" vs. "your turn") or a subtly different red
+  effect for the two flavors of `waiting` is a plausible future addition,
+  not implemented here.
 </content>

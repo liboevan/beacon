@@ -74,7 +74,7 @@ adapters/
 │                         only a tool-agnostic "normalized envelope" (see
 │                         beacon-adapter.sh's header for the contract).
 ├── claude/               The Claude Code adapter -- hook.sh/hook.ps1
-│                         (translate Claude Code's own 7 events into the
+│                         (translate Claude Code's own 8 events into the
 │                         envelope _lib expects; the ONLY place Claude
 │                         -specific logic lives, e.g. the
 │                         `<task-notification>` system-injected-prompt

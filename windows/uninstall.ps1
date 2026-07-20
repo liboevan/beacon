@@ -13,8 +13,8 @@
     2. Removes ONLY Beacon's command entries (matched by
        ..\adapters\claude\hook.ps1's absolute path) from the
        UserPromptSubmit / Notification / Stop / SubagentStart /
-       SubagentStop / PreToolUse / PostToolUse hook
-       groups -- the same 7 events install-hook.ps1 binds. Any other hook
+       SubagentStop / PreToolUse / PostToolUse / SessionEnd hook
+       groups -- the same 8 events install-hook.ps1 binds. Any other hook
        bound on those events is left completely untouched, as is every
        other settings.json key. A hook-group that only ever contained
        Beacon's entry is dropped entirely; groups with other entries keep
@@ -60,7 +60,7 @@ if (-not (Test-Path $SettingsFile)) {
 
     $removedAny = $false
 
-    foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse")) {
+    foreach ($eventName in @("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse", "SessionEnd")) {
         if (-not $hooksHash.ContainsKey($eventName)) { continue }
         $groups = @($hooksHash[$eventName])
         $newGroups = @()

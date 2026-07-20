@@ -25,7 +25,7 @@
   A hashtable built by the adapter and passed to Invoke-BeaconAdapterEvent:
 
     @{
-      op            = "turn_start|notify|turn_end|subagent_start|subagent_stop"
+      op            = "turn_start|notify|turn_end|subagent_start|subagent_stop|touch|session_end"
       sid           = "<session id>"
       cwd           = "<absolute working dir, or '' -- turn_start/notify/turn_end>"
       label         = "<who-label BEFORE the ' #<sid tail>' suffix -- turn_start/notify/turn_end>"
@@ -37,15 +37,20 @@
       exitReason    = "<subagent exit reason, or '' -- subagent_stop only>"
     }
 
+  `session_end` needs no extra fields beyond `sid` -- it deletes the sid file
+  and this session's private bookkeeping (see the `session_end` case in
+  Invoke-BeaconAdapterEvent below), it never writes a record.
+
   Field-length limits (task truncated to ~40 chars, msg to ~110 with an
   ellipsis) and the whole working/waiting/bg_done state machine live here,
   not in the adapter -- an adapter never truncates these itself, it just
   hands over the raw text.
 
   The record schema (what ends up in %USERPROFILE%\.beacon\sessions\<sid>.json)
-  is unchanged by this refactor: sid, source, host, who, task, state, ts,
-  cwd, msg -- see docs/event-schema.md "The per-session sid file (the
-  contract)".
+  is: sid, source, host, who, task, state, reason, ts, cwd, msg -- see
+  docs/event-schema.md "The per-session sid file (the contract)". `reason`
+  qualifies a `waiting` record only ("permission" or "phase_done"); every
+  other state clears it to "".
 
   NEVER-RAISE CONTRACT: every function below is best-effort; failures are
   caught and logged, never propagated to the calling adapter's `exit 0`.
@@ -138,10 +143,16 @@ function Get-BeaconExistingRecord([string]$SidFile) {
 # Read-merge-write the sid file. $Task/$Msg are nullable: $null means "leave
 # whatever's already on file alone" (defaulting to "" if the key isn't
 # present yet); an explicit value (including "") always overwrites.
-# $Identity controls whether who/cwd are (re)written from this event --
-# subagent_start/subagent_stop pass $false, since a subagent event's own
-# label/cwd describe the SUBAGENT, not the parent session, and must never
-# clobber the parent session's identity.
+# $Identity controls whether who/cwd are (re)written from this event.
+# Only turn_start (a real user prompt carrying agent_type + cwd) is
+# AUTHORITATIVE and passes $true; every other op passes $false and preserves
+# the existing who/cwd (fill-if-absent). Two reasons the others must never
+# clobber: subagent_start/subagent_stop's own label/cwd describe the SUBAGENT,
+# not the parent session; and notify/turn_end/touch may arrive without a
+# reliable agent_type/cwd (partial payload, or adapter wired mid-session),
+# where letting a basename/"claude" fallback + empty cwd overwrite
+# turn_start's good identity would silently corrupt the widget's context
+# label. Mirrors adapters/_lib/beacon_adapter_engine.py (bash-side parity).
 function Write-BeaconSidFile {
     param(
         [string]$SidFile,
@@ -153,7 +164,8 @@ function Write-BeaconSidFile {
         [string]$State,
         $Task,
         $Msg,
-        [bool]$Identity = $true
+        [bool]$Identity = $true,
+        $Reason
     )
     try {
         $rec = Get-BeaconExistingRecord $SidFile
@@ -173,6 +185,13 @@ function Write-BeaconSidFile {
         $rec["ts"] = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
         if ($null -ne $Task) { $rec["task"] = $Task } elseif (-not $rec.ContainsKey("task")) { $rec["task"] = "" }
         if ($null -ne $Msg) { $rec["msg"] = $Msg } elseif (-not $rec.ContainsKey("msg")) { $rec["msg"] = "" }
+        # `reason` qualifies a `waiting` record only -- "permission" or
+        # "phase_done" (see docs/event-schema.md "reason"). $null means
+        # "leave whatever's already on file alone" (used by `touch`, which
+        # never changes state either); every op that decides a state passes
+        # $Reason explicitly ("" clears it for a non-waiting state -- same
+        # convention as $Task/$Msg). Mirrors beacon_adapter_engine.py.
+        if ($null -ne $Reason) { $rec["reason"] = $Reason } elseif (-not $rec.ContainsKey("reason")) { $rec["reason"] = "" }
 
         $json = ($rec | ConvertTo-Json -Compress)
         $tmp = "$SidFile.tmp"
@@ -311,7 +330,7 @@ function Invoke-BeaconAdapterEvent {
                     if ($task.Length -gt 40) { $task = $task.Substring(0, 40) }
                 }
                 Update-BeaconAgentState $agentsDir $sid { param($st) $st.main_turn = "working"; return $st } | Out-Null
-                Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "working" -Task $task -Msg ""
+                Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "working" -Task $task -Msg "" -Reason ""
                 # turn_start never toasts
             }
             "notify" {
@@ -324,12 +343,19 @@ function Invoke-BeaconAdapterEvent {
                     $st = Get-BeaconAgentState $agentStatePath
                     $count = Get-BeaconActiveCount $st
                     $newState = $null
+                    $newReason = ""
                     if ($st.main_turn -eq "working") {
+                        # Genuine mid-turn ask -- always red, regardless of
+                        # subagent count.
                         $newState = "waiting"
+                        $newReason = "permission"
                     } else {
                         $newState = if ($count -eq 0) { "waiting" } else { "working" }
+                        # Idle nudge after the turn already ended: red only
+                        # when nothing's running (phase_done).
+                        $newReason = if ($newState -eq "waiting") { "phase_done" } else { "" }
                     }
-                    Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State $newState -Task $null -Msg $null
+                    Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State $newState -Task $null -Msg $null -Identity $false -Reason $newReason
                 }
                 if ($toastLevel -in @("red", "all")) {
                     Send-BeaconToast "$([char]0x23F3) $who — input needed" $msg
@@ -343,7 +369,10 @@ function Invoke-BeaconAdapterEvent {
                 $count = Get-BeaconActiveCount $st
 
                 $newState = if ($count -gt 0) { "working" } else { "waiting" }
-                Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State $newState -Task $null -Msg $last
+                # Stop with nothing left running is the "phase_done" red --
+                # the turn itself just ended, not a mid-turn permission ask.
+                $newReason = if ($newState -eq "waiting") { "phase_done" } else { "" }
+                Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State $newState -Task $null -Msg $last -Identity $false -Reason $newReason
                 if ($toastLevel -eq "all") {
                     $body = if ($last) { $last } else { "Task finished" }
                     Send-BeaconToast "$([char]0x2705) $who — done" $body
@@ -361,7 +390,7 @@ function Invoke-BeaconAdapterEvent {
                     return $st
                 } | Out-Null
                 # count is now >=1 by construction -- state stays/becomes working.
-                Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "working" -Task $null -Msg $null -Identity $false
+                Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "working" -Task $null -Msg $null -Identity $false -Reason ""
             }
             "subagent_stop" {
                 $agentId = [string]$Envelope["agentId"]
@@ -383,9 +412,9 @@ function Invoke-BeaconAdapterEvent {
                 $mainTurn = $st.main_turn
 
                 if ($count -eq 0 -and $mainTurn -eq "ended") {
-                    Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "bg_done" -Task $null -Msg $null -Identity $false
+                    Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "bg_done" -Task $null -Msg $null -Identity $false -Reason ""
                 } else {
-                    Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "working" -Task $null -Msg $null -Identity $false
+                    Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State "working" -Task $null -Msg $null -Identity $false -Reason ""
                 }
             }
             "touch" {
@@ -407,6 +436,23 @@ function Invoke-BeaconAdapterEvent {
                 if ($existing.ContainsKey("state") -and $existing["state"]) {
                     Write-BeaconSidFile -SidFile $sidFile -Sid $sid -Who $who -Cwd $cwd -Source $SourceName -Host_ $HostName -State ([string]$existing["state"]) -Task $null -Msg $null -Identity $false
                 }
+            }
+            "session_end" {
+                # Closed-session zombie fix: a session that no longer exists
+                # should contribute to NO lamp at all -- not stay "working"
+                # until working_max_minutes, not linger red/amber until
+                # stale/drop. Delete the sid file (the widget's contract) AND
+                # this adapter's own private per-session bookkeeping file
+                # (main_turn + active-subagent set), so a later session_id
+                # reuse starts from a clean slate.
+                #
+                # Best-effort, never-raise: SessionEnd can fire on a
+                # perfectly normal exit, and the sid file/bookkeeping may
+                # already be gone -- a missing file is a silent no-op, not an
+                # error. Never toasts.
+                try { Remove-Item -Path $sidFile -Force -ErrorAction SilentlyContinue } catch {}
+                $agentStatePath = Get-BeaconAgentStatePath $agentsDir $sid
+                try { Remove-Item -Path $agentStatePath -Force -ErrorAction SilentlyContinue } catch {}
             }
             default {
                 # Unknown/unmapped op -- silently ignored (never-raise contract).

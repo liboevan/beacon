@@ -109,11 +109,30 @@ def load_existing():
         return {}
 
 
-def write_sid(state, task=None, msg=None, identity=True):
-    # identity=False (used by subagent_start/subagent_stop) preserves the
-    # existing who/cwd rather than overwriting them from this event -- a
-    # subagent event's own label/cwd describe the SUBAGENT, not the parent
-    # session, and must never clobber the parent session's identity.
+def write_sid(state, task=None, msg=None, identity=True, reason=None):
+    # identity=True is AUTHORITATIVE for who/cwd -- it (re)writes them from
+    # this event. Only turn_start (a real user prompt, carrying the session's
+    # agent_type + cwd) is authoritative; every other op passes identity=False.
+    #
+    # identity=False preserves the existing who/cwd (fill-if-absent via
+    # setdefault) rather than overwriting them from this event. Two reasons it
+    # must never clobber:
+    #   - subagent_start/subagent_stop: their own label/cwd describe the
+    #     SUBAGENT, not the parent session.
+    #   - notify/turn_end/touch: these events may arrive without a reliable
+    #     agent_type/cwd (a partial payload, or an adapter wired mid-session),
+    #     in which case the adapter falls back to a basename/"claude" label and
+    #     an empty cwd -- letting that overwrite turn_start's good identity
+    #     would silently corrupt the widget's "who -- task" context label. If
+    #     one of these is the FIRST event a session ever sees (no turn_start
+    #     yet), setdefault still seeds who/cwd from it as a best-effort.
+    #
+    # `reason` qualifies a `waiting` record only (see docs/event-schema.md
+    # "reason"): "permission" (mid-turn ask) or "phase_done" (turn/idle
+    # nudge, nothing running). reason=None means "leave whatever's already on
+    # file alone" (used by `touch`, which never changes state either) --
+    # every op that actually decides a state passes reason explicitly (""
+    # to clear it for a non-waiting state, same convention as task/msg).
     if not sessions_dir:
         return
     rec = load_existing()
@@ -139,6 +158,10 @@ def write_sid(state, task=None, msg=None, identity=True):
         rec["msg"] = msg
     elif "msg" not in rec:
         rec["msg"] = ""
+    if reason is not None:
+        rec["reason"] = reason
+    elif "reason" not in rec:
+        rec["reason"] = ""
     try:
         tmp = sid_file + ".tmp"
         with open(tmp, "w") as f:
@@ -240,7 +263,7 @@ def _count(st):
 
 
 # ---------------------------------------------------------------------------
-# op dispatch -- the 5 generic lifecycle points every adapter maps its own
+# op dispatch -- the 7 generic lifecycle points every adapter maps its own
 # tool's events onto. See adapters/TEMPLATE.md for the full contract.
 # ---------------------------------------------------------------------------
 if op == "turn_start":
@@ -258,7 +281,7 @@ if op == "turn_start":
         return st
     with_agent_state(sid, _mark_working)
 
-    write_sid("working", task=task, msg="")
+    write_sid("working", task=task, msg="", reason="")
     # turn_start never toasts
     sys.exit(0)
 
@@ -280,10 +303,16 @@ if op == "notify":
     count = _count(st)
     main_turn = st.get("main_turn", "ended")
     if main_turn == "working":
+        # Genuine mid-turn ask -- always red, regardless of subagent count.
         new_state = "waiting"
+        new_reason = "permission"
     else:
         new_state = "waiting" if count == 0 else "working"
-    write_sid(new_state)  # keep existing task/msg, don't touch internal main_turn/count
+        # Idle "waiting for input" nudge firing after the turn already
+        # ended: red only when nothing's running (phase_done), else stays
+        # working (no reason -- not a waiting state).
+        new_reason = "phase_done" if new_state == "waiting" else ""
+    write_sid(new_state, identity=False, reason=new_reason)  # keep existing task/msg + who/cwd; don't touch internal main_turn/count
     if toast_level in ("red", "all"):
         emit(f"⏳ {who} — input needed", msg)
     sys.exit(0)
@@ -299,7 +328,10 @@ if op == "turn_end":
     count = _count(st)
 
     new_state = "working" if count > 0 else "waiting"
-    write_sid(new_state, msg=last)  # keep existing task
+    # Stop with nothing left running is the "phase_done" red -- the turn
+    # itself just ended, not a mid-turn permission ask.
+    new_reason = "phase_done" if new_state == "waiting" else ""
+    write_sid(new_state, msg=last, identity=False, reason=new_reason)  # keep existing task + who/cwd
     if toast_level == "all":
         emit(f"✅ {who} — done", last or "Task finished")
     sys.exit(0)
@@ -317,7 +349,7 @@ if op == "subagent_start":
     with_agent_state(sid, _add)
 
     # count is now >=1 by construction -- state stays/becomes working.
-    write_sid("working", identity=False)
+    write_sid("working", identity=False, reason="")
     sys.exit(0)
 
 if op == "subagent_stop":
@@ -343,9 +375,9 @@ if op == "subagent_stop":
     main_turn = st.get("main_turn", "ended")
 
     if count == 0 and main_turn == "ended":
-        write_sid("bg_done", identity=False)
+        write_sid("bg_done", identity=False, reason="")
     else:
-        write_sid("working", identity=False)
+        write_sid("working", identity=False, reason="")
     sys.exit(0)
 
 if op == "touch":
@@ -366,6 +398,38 @@ if op == "touch":
         sys.exit(0)
     write_sid(existing_state, identity=False)  # task=None/msg=None (default) -> preserve both; only ts moves
     # touch never toasts
+    sys.exit(0)
+
+if op == "session_end":
+    # Closed-session zombie fix: a session that no longer exists should
+    # contribute to NO lamp at all -- not stay "working" until
+    # working_max_minutes, not linger red/amber until stale/drop. Delete the
+    # sid file (the widget's contract) AND this adapter's own private
+    # per-session bookkeeping (main_turn + active-subagent set + its flock
+    # file), so a later session_id reuse (unlikely, but not impossible)
+    # starts from a clean slate rather than inheriting a dead session's
+    # state.
+    #
+    # Best-effort, never-raise: SessionEnd can fire on a perfectly normal
+    # exit, and the sid file/bookkeeping may already be gone (e.g. dropped by
+    # the widget's own stale/drop cutoff, or a session that never wrote one
+    # in the first place) -- a missing file is a silent no-op, not an error.
+    # Never toasts.
+    if sid_file:
+        try:
+            os.remove(sid_file)
+        except Exception:
+            pass
+    if agents_dir:
+        state_path, lock_path = _agent_state_paths(sid)
+        try:
+            os.remove(state_path)
+        except Exception:
+            pass
+        try:
+            os.remove(lock_path)
+        except Exception:
+            pass
     sys.exit(0)
 
 # Unknown/unmapped op -- silently ignored (never-raise contract).

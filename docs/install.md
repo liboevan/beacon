@@ -23,10 +23,11 @@ Beacon 的构建过程**不会**自动运行任何安装脚本,也**不会**触�
 | **WSL** | WSL(Linux) | `adapters/claude/hook.sh`(bash) | WSL 的 `~/.claude/settings.json` | `/mnt/c/Users/<user>/.beacon/sessions/` |
 | **原生 Windows** | 直接在 Windows 上,不经过 WSL | `adapters/claude/hook.ps1`(PowerShell) | Windows 自己的 `%USERPROFILE%\.claude\settings.json` | 本机的 `%USERPROFILE%\.beacon\sessions\` |
 
-两种 hook 变体共享完全相同的每会话 JSON 契约、相同的 7 事件状态机
+两种 hook 变体共享完全相同的每会话 JSON 契约、相同的 8 事件状态机
 (`UserPromptSubmit` / `Notification` / `Stop` / `SubagentStart` /
-`SubagentStop` / `PreToolUse` / `PostToolUse`——最后两个是 v2 收尾 Pass B
-新增的保活 keep-alive 事件)、相同的 `who`/`task` 判定逻辑和 toast 触发条件(见
+`SubagentStop` / `PreToolUse` / `PostToolUse` / `SessionEnd`——中间两个是
+v2 收尾 Pass B 新增的保活 keep-alive 事件,`SessionEnd` 是已关闭会话的
+僵尸问题修复)、相同的 `who`/`task` 判定逻辑和 toast 触发条件(见
 [`event-schema.md`](event-schema.md))——它们是同一套行为的两种实现,而
 不是两个不同的功能。挂件(`windows/beacon-widget/`)并不关心、也不需要知道
 是哪种拓扑写入了某个会话文件;它只是轮询会话目录,这也是两种变体最终都
@@ -89,6 +90,9 @@ Beacon 的构建过程**不会**自动运行任何安装脚本,也**不会**触�
     ],
     "PostToolUse": [
       { "hooks": [ { "type": "command", "command": "/path/to/beacon/adapters/claude/hook.sh" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "/path/to/beacon/adapters/claude/hook.sh" } ] }
     ]
   }
 }
@@ -96,7 +100,9 @@ Beacon 的构建过程**不会**自动运行任何安装脚本,也**不会**触�
 
 `PreToolUse`/`PostToolUse` 是 v2 收尾 Pass B 新增的保活(keep-alive)绑定——
 只重新盖 `ts` 戳,不产生任何 toast,见 [`event-schema.md`](event-schema.md)
-"hook 消费的事件"。(把路径换成你克隆本仓库后 `adapters/claude/hook.sh` 的绝对路径。)重启/重新
+"hook 消费的事件"。`SessionEnd` 是已关闭会话的僵尸问题修复——会删除该
+会话的 sid 文件,让一个已关闭的会话不再继续亮灯;同样从不产生 toast。
+(把路径换成你克隆本仓库后 `adapters/claude/hook.sh` 的绝对路径。)重启/重新
 加载你的 Claude Code 会话以生效。
 
 如果你已经有另一个绑定在这些事件上的、会触发通知/toast 的 hook,请在
@@ -114,7 +120,7 @@ bash /path/to/beacon/adapters/claude/install.sh --dev
 "生产者安装")。如果 `~/.claude` 不存在会先创建它(以及一个空的
 `settings.json`),会先备份任何已存在的 `~/.claude/settings.json`(在旁边
 生成一份带时间戳的 `.beacon-backup-<ts>` 副本),然后**合并**一条新的 hook
-绑定,把 `adapters/claude/hook.sh`(绝对路径)绑定到全部 7 个事件上(含 v2 收尾 Pass B 新增的 PreToolUse/PostToolUse 保活事件,见 event-schema.md),做法
+绑定,把 `adapters/claude/hook.sh`(绝对路径)绑定到全部 8 个事件上(含 v2 收尾 Pass B 新增的 PreToolUse/PostToolUse 保活事件,以及 SessionEnd 已关闭会话僵尸问题修复,见 event-schema.md),做法
 与手动粘贴完全一致。它**不会**清空这些事件上已有的内容:任何已经绑定在
 那里的其他 hook 都会被完整保留,`settings.json` 里的其他每个键也是如此。
 它是幂等的——重复运行会通过脚本路径识别出 Beacon 自己的绑定并跳过,不会
@@ -127,7 +133,7 @@ bash /path/to/beacon/adapters/claude/install.sh --dev
 bash /path/to/beacon/adapters/claude/uninstall.sh --dev
 ```
 
-先备份 `settings.json`,然后*只*移除这 7 个事件里属于 Beacon 的命令条目
+先备份 `settings.json`,然后*只*移除这 8 个事件里属于 Beacon 的命令条目
 (其他内容——任何其他 hook、其他键——都保持不变),并且作为附带操作,尽力
 移除 Windows 登录启动快捷方式(通过 `powershell.exe` 互操作——如果互操作
 不可达,也绝不会让脚本失败)。可逆:重新运行
@@ -197,7 +203,7 @@ bash /path/to/beacon/install/install-adapter.sh claude
 1. 校验 `adapters/claude/install.sh` 在这个仓库里存在(`<tool>` 缺失或未知会打印用法 + 当前仓库里可用的工具列表,非零退出)。
 2. 把共享的 `adapters/_lib/*` 拷贝/刷新进 `$BEACON_HOME/bin/adapters/_lib/`。
 3. 把 `adapters/claude/hook.*`(`hook.sh`、`hook.ps1`)拷贝进 `$BEACON_HOME/bin/adapters/claude/`。
-4. 跑 `adapters/claude/install.sh`(带上 `$BEACON_INSTALLED_ADAPTER_DIR` 指向刚装好的目录)——把 hook 绑定重新指向安装路径,绑定全部 7 个事件:与手动粘贴/`--dev` 同样的合并/备份/幂等保证(不清空事件、不动其他 hook、备份 settings.json、对已有非 Beacon 绑定只警告不改动),外加一条:如果检测到**这个仓库自己**旧的 hook 绑定、pre-v2 的 `hook/beacon-hook.sh` 路径,或更早一次安装留下的绑定,会把它**替换**成新的安装路径绑定,而不是让两者同时存在、造成重复写入/重复 toast。
+4. 跑 `adapters/claude/install.sh`(带上 `$BEACON_INSTALLED_ADAPTER_DIR` 指向刚装好的目录)——把 hook 绑定重新指向安装路径,绑定全部 8 个事件:与手动粘贴/`--dev` 同样的合并/备份/幂等保证(不清空事件、不动其他 hook、备份 settings.json、对已有非 Beacon 绑定只警告不改动),外加一条:如果检测到**这个仓库自己**旧的 hook 绑定、pre-v2 的 `hook/beacon-hook.sh` 路径,或更早一次安装留下的绑定,会把它**替换**成新的安装路径绑定,而不是让两者同时存在、造成重复写入/重复 toast。
 
 如果这台主机还跑另一个 agent 工具,对那个工具再跑一次
 `install-adapter.sh <tool>` 即可,互不影响。
@@ -255,10 +261,11 @@ bash /path/to/beacon/install/uninstall-producer.sh --purge  # 连 sessions/ 和 
 **`adapters/claude/install.sh --dev`/`uninstall.sh --dev` 仍然可用**,作为
 快速本地验证/开发迭代的便捷方式(直接绑定仓库路径,不经过
 `install-adapter.sh` 的拷贝步骤)——这是 pre-v2 的 `hook/install.sh`/
-`hook/uninstall.sh` 那条"开发迭代快速绑定"能力的直接延续,现在覆盖全部 7
+`hook/uninstall.sh` 那条"开发迭代快速绑定"能力的直接延续,现在覆盖全部 8
 个事件(旧脚本当年只绑定 3 个,预留在 `SubagentStart`/`SubagentStop` 加入
 之前,一直没有跟着更新——这次顺手补上,不再是一个安静的缺口;`PreToolUse`/
-`PostToolUse` 是这次 v2 收尾 Pass B 新增的保活事件)。但如上文
+`PostToolUse` 是这次 v2 收尾 Pass B 新增的保活事件;`SessionEnd` 是已关闭
+会话的僵尸问题修复)。但如上文
 所述,如果你打算让它长期挂着,`install-serve.sh` + `install-adapter.sh`
 才是推荐路径,原因就是开头那段"源码 == 运行时"的风险。
 
@@ -294,13 +301,17 @@ bash /path/to/beacon/install/uninstall-producer.sh --purge  # 连 sessions/ 和 
     ],
     "PostToolUse": [
       { "hooks": [ { "type": "command", "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\path\\to\\beacon\\adapters\\claude\\hook.ps1\"" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\path\\to\\beacon\\adapters\\claude\\hook.ps1\"" } ] }
     ]
   }
 }
 ```
 
 `PreToolUse`/`PostToolUse` 是 v2 wrap-up Pass B 的 keep-alive 绑定——理由与
-路径 A 上面完全相同的两项一致。(把路径换成你克隆本仓库的实际位置。)重启/
+路径 A 上面完全相同的两项一致。`SessionEnd` 是已关闭会话的僵尸问题修复——
+理由与路径 A 上面的那一项一致。(把路径换成你克隆本仓库的实际位置。)重启/
 重新加载你的 Claude Code 会话以生效。与路径 A 一样,一旦确认 Beacon 正常
 工作,就移除这些事件上任何旧的、会触发通知/toast 的 hook 绑定,以避免收到
 两份 toast。
@@ -315,11 +326,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\to\beacon\windo
 但目标是 Windows 自己的 `%USERPROFILE%\.claude\settings.json`,绑定的是
 `adapters/claude/hook.ps1`(通过上面展示的同一条
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "...\hook.ps1"`
-命令),覆盖同样的全部 7 个事件(**v2 wrap-up Pass C**:这个安装脚本以前只
+命令),覆盖同样的全部 8 个事件(**v2 wrap-up Pass C**:这个安装脚本以前只
 绑定前 3 个——`UserPromptSubmit` / `Notification` / `Stop`——这让原生
 Windows 的 Claude 安装缺少 `adapters/claude/install.sh` 早就覆盖了的
 `PreToolUse`/`PostToolUse` keep-alive 修复;这里把它修好,让两条路径绑定的
-事件集合和 `adapters/claude/hook.ps1` 自身处理的完全一致)。同样会检测并
+事件集合和 `adapters/claude/hook.ps1` 自身处理的完全一致;`SessionEnd` 是
+后来随已关闭会话僵尸问题修复一起加入的)。同样会检测并
 警告已有的绑定,同样保证"绝不改动其他任何键"。
 
 **卸载(原生 Windows 主机,如果你用的是安装脚本):**
@@ -662,6 +674,15 @@ echo '{"hook_event_name":"UserPromptSubmit","session_id":"abc123def456","cwd":"/
   ```
   会重新盖 `abc123def456.json` 的 `ts` 戳,但 `state`/`who`/`task`/`msg`
   全部保持不变——对比这次调用前后的 `ts` 字段即可验证。
+- 一个 `SessionEnd` 载荷——已关闭会话的僵尸问题修复,例如:
+  ```bash
+  echo '{"hook_event_name":"SessionEnd","session_id":"abc123def456"}' \
+    | BEACON_TOAST=off bash adapters/claude/hook.sh
+  ```
+  会直接删除 `abc123def456.json`(以及它在
+  `${TMPDIR:-/tmp}/claude-beacon/agents/` 下的内部记录文件)——之后确认
+  sid 文件确实已经消失。完整自动化版本见 `tests/run.sh`(运行
+  `bash tests/run.sh`),它在一个隔离的沙箱目录里跑完整套序列。
 
 ……借此观察读-合并-写流程如何在所有事件之间保留 `task`,以及
 [`lamp-semantics.md`](lamp-semantics.md)中的完整转换表如何逐步演出。可以
@@ -711,7 +732,7 @@ beacon/
 │   │   ├── beacon-adapter.ps1   PowerShell 版共享库(函数 Invoke-BeaconAdapterEvent)
 │   │   └── beacon_adapter_engine.py   状态机引擎——sid 文件原子读-合并-写、working/waiting/bg_done 状态机;只认归一化 envelope,不认识任何具体工具
 │   ├── claude/                   Claude Code 的 adapter
-│   │   ├── hook.sh              WSL 端——把 Claude Code 的 7 个事件翻译成 envelope,唯一存放 Claude quirks(`<task-notification>` 忽略规则等)的地方
+│   │   ├── hook.sh              WSL 端——把 Claude Code 的 8 个事件翻译成 envelope,唯一存放 Claude quirks(`<task-notification>` 忽略规则等)的地方
 │   │   ├── hook.ps1             原生 Windows 端——与 hook.sh 完全对等
 │   │   ├── install.sh           WSL 端 settings.json 绑定(生产模式由 install-adapter.sh 驱动;--dev 直接绑定仓库路径,不会自动运行)
 │   │   ├── uninstall.sh         反向操作
@@ -727,6 +748,9 @@ beacon/
 │   ├── uninstall-serve.sh        反向操作 install-serve.sh:停用+删除 systemd 单元、删除 beacon-serve 的运行时拷贝;默认保留 sessions/ 和 token,--purge 连它们一起删除
 │   ├── uninstall-adapter.sh <tool>  反向操作 install-adapter.sh <tool>:跑 adapters/<tool>/uninstall.sh 解绑,再删除对应的运行时拷贝(保留共享的 adapters/_lib/)
 │   └── uninstall-producer.sh     薄封装 = uninstall-adapter.sh claude + uninstall-serve.sh
+├── tests/                         adapter 回归测试套件(仅 bash + python3,Linux/WSL)——把合成载荷喂给真实的 adapters/claude/hook.sh,写入一个隔离沙箱(mktemp 出的 sessions 目录 + mktemp 出的 TMPDIR,绝不碰真正的 ~/.beacon/sessions),校验产出的 sid 文件 JSON;运行方式:`bash tests/run.sh`
+│   ├── run.sh                    入口脚本——PASS/FAIL 汇总,任何一项失败则非零退出
+│   └── assert_sid.py             辅助脚本:读取一份 sid 文件 JSON 记录,校验 key=val 期望值
 └── windows/
     ├── beacon-widget/             挂件:编译型 C# WPF 应用(源码,非二进制)
     │   ├── beacon-widget.csproj  ApplicationIcon + 内嵌的 beacon.ico 资源 + ApplicationManifest

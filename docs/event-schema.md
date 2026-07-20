@@ -27,12 +27,13 @@ Claude Code (WSL)                              Windows
 │ (UserPromptSubmit /      │ ─────────────────► │ beacon-widget.exe        │
 │  Notification / Stop /   │  每个 sid 一个文件 │ (WPF,每 1-2 秒轮询一次, │
 │  SubagentStart/Stop /    │                    │  归纳为三盏灯)           │
-│  PreToolUse/PostToolUse) │                    │                          │
+│  PreToolUse/PostToolUse/ │                    │                          │
+│  SessionEnd)             │                    │                          │
 └─────────────────────────┘                    └──────────────────────────┘
 Claude Code (原生 Windows)                      Windows(同一台机器)
 ┌─────────────────────────┐                    ┌──────────────────────────┐
 │ adapters/claude/hook.ps1 │  写入 JSON 文件    │ windows/beacon-widget/   │
-│ (相同的 7 个事件)        │ ─────────────────► │ beacon-widget.exe        │
+│ (相同的 8 个事件)        │ ─────────────────► │ beacon-widget.exe        │
 │                          │  每个 sid 一个文件 │ (同一个文件,同一个      │
 └─────────────────────────┘                    │  目录)                   │
         │                                       └──────────────────────────┘
@@ -41,12 +42,14 @@ Claude Code (原生 Windows)                      Windows(同一台机器)
 
 - **`adapters/claude/hook.sh`**——WSL 端的 hook。绑定到 Claude Code 的
   `UserPromptSubmit`、`Notification`、`Stop`、`SubagentStart`、
-  `SubagentStop`、`PreToolUse`、`PostToolUse` 这几个 hook 事件(后两个是
-  v2 收尾 Pass B 新增的保活 keep-alive,见下文"hook 消费的事件"表格里的
-  `touch`)。每次事件触发时,它都会对该会话的状态
-  文件执行"读取-合并-写入",然后可选地通过 `powershell.exe` 互操作触发一条
-  Windows toast 通知。
-- **`adapters/claude/hook.ps1`**——原生 Windows 端的 hook。同样的七个事件、同样
+  `SubagentStop`、`PreToolUse`、`PostToolUse`、`SessionEnd` 这几个 hook
+  事件(`PreToolUse`/`PostToolUse` 是 v2 收尾 Pass B 新增的保活
+  keep-alive,见下文"hook 消费的事件"表格里的 `touch`;`SessionEnd` 是
+  "已关闭会话仍然亮灯"僵尸问题的修复,见下文的 `session_end`)。每次事件
+  触发时,它都会对该会话的状态文件执行"读取-合并-写入"(`SessionEnd`
+  则是删除),然后可选地通过 `powershell.exe` 互操作触发一条 Windows
+  toast 通知。
+- **`adapters/claude/hook.ps1`**——原生 Windows 端的 hook。同样的八个事件、同样
   的读取-合并-写入逻辑、同样的 toast 触发条件——只是直接跑在 PowerShell 里,
   不需要经过 WSL/互操作这一步,因为 Claude Code 和 toast 相关 API 本来就在
   同一台机器上。具体如何与 `hook.sh` 保持行为一致,详见下文"两个
@@ -64,17 +67,18 @@ Claude Code 既可以跑在 WSL 里,也可以原生跑在 Windows 上(挂件无�
 ## hook 消费的事件
 
 hook(WSL 用 `adapters/claude/hook.sh`,原生 Windows 用 `adapters/claude/hook.ps1`——
-见下文"两个 hook 变体的对等关系")绑定了七个 Claude Code hook 事件:
+见下文"两个 hook 变体的对等关系")绑定了八个 Claude Code hook 事件:
 
 | 事件 | hook 读取的字段 | 用途 |
 |-------|------------------------|----------|
-| `UserPromptSubmit` | `hook_event_name`、`session_id`、`cwd`、`agent_type`、`prompt` | 开启一个回合:`main_turn = working`,`state = working`,`task` 取自 `prompt` 的前约 40 个字符 |
-| `Notification` | `hook_event_name`、`session_id`、`cwd`、`agent_type`、`message` | 若子任务仍活跃则 `state = working`,否则为 `waiting`(需要你)——与 `Stop` 的计数判断逻辑一致 |
-| `Stop` | `hook_event_name`、`session_id`、`cwd`、`agent_type`、`last_assistant_message` | 结束一个回合:`main_turn = ended`;若子任务仍活跃则 `state = working`,否则为 `waiting`。`msg` 取自 `last_assistant_message` 约 110 字符的片段 |
-| `SubagentStart` | `hook_event_name`、`session_id`、`agent_id` | 把 `agent_id` 加入该主会话的活跃子任务集合;`state = working` |
-| `SubagentStop` | `hook_event_name`、`session_id`、`agent_id`、`exit_reason` | 把 `agent_id` 从活跃子任务集合中移除;若这次移除让集合归零且主回合已结束,则 `state = bg_done`,否则为 `working` |
-| `PreToolUse` | `hook_event_name`、`session_id` | **保活(keep-alive,v2 收尾 Pass B)**:共享引擎的 `touch` 操作——只重新盖 `ts` 戳,`state` 及其他字段原样不动。若该 sid 尚无记录文件(理论上不该发生,`turn_start` 应该已经先写过),静默跳过 |
+| `UserPromptSubmit` | `hook_event_name`、`session_id`、`cwd`、`agent_type`、`prompt` | 开启一个回合:`main_turn = working`,`state = working`,`reason` 清空,`task` 取自 `prompt` 的前约 40 个字符 |
+| `Notification` | `hook_event_name`、`session_id`、`cwd`、`agent_type`、`message` | 若子任务仍活跃则 `state = working`,否则为 `waiting`(需要你)——与 `Stop` 的计数判断逻辑一致。写入 `waiting` 时同时设置 `reason`——若是真正的回合中途请求(`main_turn == working`)则为 `"permission"`,否则(回合已结束后的空闲提醒)为 `"phase_done"` |
+| `Stop` | `hook_event_name`、`session_id`、`cwd`、`agent_type`、`last_assistant_message` | 结束一个回合:`main_turn = ended`;若子任务仍活跃则 `state = working`,否则为 `waiting` 并附带 `reason = "phase_done"`。`msg` 取自 `last_assistant_message` 约 110 字符的片段 |
+| `SubagentStart` | `hook_event_name`、`session_id`、`agent_id` | 把 `agent_id` 加入该主会话的活跃子任务集合;`state = working`,`reason` 清空 |
+| `SubagentStop` | `hook_event_name`、`session_id`、`agent_id`、`exit_reason` | 把 `agent_id` 从活跃子任务集合中移除;若这次移除让集合归零且主回合已结束,则 `state = bg_done`,否则为 `working`——无论哪种,`reason` 都会被清空 |
+| `PreToolUse` | `hook_event_name`、`session_id` | **保活(keep-alive,v2 收尾 Pass B)**:共享引擎的 `touch` 操作——只重新盖 `ts` 戳,`state`、`reason` 及其他字段原样不动。若该 sid 尚无记录文件(理论上不该发生,`turn_start` 应该已经先写过),静默跳过 |
 | `PostToolUse` | `hook_event_name`、`session_id` | 与 `PreToolUse` 相同的 `touch` 操作——两者都绑定,让 `ts` 在每次工具调用前后都刷新一次 |
+| `SessionEnd` | `hook_event_name`、`session_id` | **已关闭会话的僵尸问题修复**:共享引擎的 `session_end` 操作——删除该会话的 sid 文件(以及它的内部记录文件,见下文"hook 内部记录"),让一个已关闭的会话不再点亮任何一盏灯。当 Claude Code 会话关闭/退出时触发(正常结束、终端被关闭,或进程被杀死)。若 sid 文件已经不存在则静默跳过。从不弹 toast |
 
 `session_id` 始终是**主**会话的 id,即便在 `SubagentStart`/`SubagentStop`
 事件里也是如此——hook 正是靠这个来给自己的内部每会话记录建立索引(详见
@@ -99,8 +103,8 @@ hook(WSL 用 `adapters/claude/hook.sh`,原生 Windows 用 `adapters/claude/hook.
 | `off`          | 从不弹 toast |
 
 `UserPromptSubmit`、`SubagentStart`、`SubagentStop`、`PreToolUse`、
-`PostToolUse` 无论如何都不会弹 toast——一个后台完成的 toast 提醒是一个
-合理的未来增强方向,目前尚未实现。
+`PostToolUse`、`SessionEnd` 无论如何都不会弹 toast——一个后台完成的
+toast 提醒是一个合理的未来增强方向,目前尚未实现。
 
 环境变量 `BEACON_TOAST`(`red`/`all`/`off`)会覆盖配置文件中的设置,便于
 快速手动测试(见 [`install.md`](install.md)"手动测试"一节)。
@@ -152,6 +156,7 @@ profile 路径始终用于定位挂件的 `config.json`,即下文"toast 通知"�
   "who": "nikita #a1b2",
   "task": "traffic-light widget",
   "state": "working|waiting|bg_done",
+  "reason": "permission|phase_done|",
   "ts": 1737000000,
   "cwd": "/home/dev/projects/myrepo",
   "msg": "optional last-assistant snippet"
@@ -163,17 +168,32 @@ profile 路径始终用于定位挂件的 `config.json`,即下文"toast 通知"�
 | `sid` | Claude Code 的 `session_id`——同时也是文件名(去掉 `.json`) |
 | `source` | **v2 新增(已实现)。** 产生这条记录的 agent 工具,默认 `"claude"`,可用 `BEACON_SOURCE` 环境变量覆盖。每次 `write_sid()`/`Write-BeaconSidFile` 调用都会写入,与 `identity` 参数无关(它是主机级别的不变量,不是会话"身份"字段)。缺失时挂件按 `"claude"` 默认(见 [`architecture-v2.md`](architecture-v2.md)"v1 → v2 的兼容性") |
 | `host` | **v2 新增(已实现)。** 产生这条记录的机器名(`hostname`/`$env:COMPUTERNAME`,解析失败则 `"unknown"`)。同样每次写入都会带上。缺失时挂件按本机主机名(本地目录消费者)或 `"localhost"`(HTTP 消费者,见 [`serve.md`](serve.md))默认 |
-| `who` | 如果 hook 载荷里有 `agent_type` 就用它,否则用仓库目录名(`cwd` 的最后一段路径);末尾会附加一个 `#<sid 最后 4 位>` 的区分符,让两个同名 agent 的会话依然能区分开来。只会由主会话事件(`UserPromptSubmit`/`Notification`/`Stop`)设置——`SubagentStart`/`SubagentStop`/`PreToolUse`/`PostToolUse` 从不会覆盖它 |
+| `who` | 如果 hook 载荷里有 `agent_type` 就用它,否则用仓库目录名(`cwd` 的最后一段路径);末尾会附加一个 `#<sid 最后 4 位>` 的区分符,让两个同名 agent 的会话依然能区分开来。**`UserPromptSubmit` 是权威事件**——它总会(重新)写入 `who`。`Notification`/`Stop` 只在 `who` 缺失时才填充(绝不覆盖),因此一个字段不全的 `Notification`/`Stop` 载荷(缺 `agent_type`/`cwd`)永远不会把 `UserPromptSubmit` 建立的身份冲成 basename/`claude` 回退值——但如果某会话收到的第一个事件就是 `Notification`/`Stop`(adapter 半途接入),它仍会尽力种下 `who`。`SubagentStart`/`SubagentStop`/`PreToolUse`/`PostToolUse` 则完全不碰它 |
 | `task` | 最近一次用户提示词的前约 40 个字符(只有 `UserPromptSubmit` 携带 `prompt`;其他每个事件都保留文件里原有的 `task`) |
 | `state` | `working` / `waiting` / `bg_done` 三者之一——完整转换表见 [`lamp-semantics.md`](lamp-semantics.md)。`PreToolUse`/`PostToolUse`(`touch`)只重新盖 `ts` 戳,绝不改变这个字段 |
+| `reason` | **adapter 侧新增字段。** 只用来限定 `waiting` 这一种记录——当红灯来自一次真正的回合中途 `Notification`(`main_turn == working`,无论子任务计数如何,此刻都必须挡在用户面前)时为 `"permission"`;当红灯来自没有子任务在跑的 `Stop`,或回合已结束之后才触发的空闲 `Notification` 时为 `"phase_done"`。任何非 `waiting` 的写入(`working`/`bg_done`)都会把它清空为 `""`——它绝不会从上一条 `waiting` 记录里延续下来。`touch` 不会碰它,和它不拥有的其他字段一样。两个 hook 变体写入的逻辑完全一致。目前挂件尚未消费这个字段(`LampReducer` 仍然只读 `state`)——用它做一个悬停标签/视觉区分是一个已记录的后续工作,不在引入这个字段的 adapter 侧改动范围内 |
 | `ts` | 最后一次写入的 Unix 秒数——挂件用它来判断年龄/是否过期。对 `working` 会话用 `working_max_minutes`;对 `waiting`/`bg_done` 用 `stale_minutes`/`drop_minutes`(见 [`config.md`](config.md)、[`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期")。`PreToolUse`/`PostToolUse` 会在每次工具调用前后重新盖这个戳,而不改变其他任何字段 |
-| `cwd` | 主会话的工作目录,取自 hook 载荷。与 `who` 遵循同样的"只有主会话事件才会设置"规则 |
+| `cwd` | 主会话的工作目录,取自 hook 载荷。与 `who` 遵循同样的"权威 vs 填充"规则:`UserPromptSubmit` 总会(重新)写入;`Notification`/`Stop` 只在缺失时填充;subagent/tool 事件从不碰它 |
 | `msg` | 可选。在 `Stop` 时填入 `last_assistant_message` 约 110 字符的片段。其他每个事件都不会改动它,因此它始终反映最近一个已完成回合的内容 |
 
 hook 通过"先写临时文件,再 rename"(在同一文件系统上是原子操作)的方式写
 每个文件,因此挂件轮询时永远不会读到一个写了一半的文件——即便读到一个
 格式错误的文件,也只会被当作"这一轮跳过,下一轮再试",绝不会导致崩溃。
 挂件从不写这些文件,只读取它们(`SessionRecord.cs`/`SessionStore.cs`)。
+
+### `SessionEnd`——删除 sid 文件(会话关闭语义)
+
+与上面所有事件不同,`SessionEnd` 从不写入 sid 文件——它会**删除**该文件
+(以及这个会话在 `${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json` 下的
+内部记录文件,bash 一侧还有对应的 `.lock` 文件——见下文"hook 内部记录")。
+这是"已关闭会话仍然亮灯"僵尸问题的修复:此前,关闭/退出一个 Claude Code
+会话根本不会触发任何 beacon hook,所以一个回合中途被杀死的会话会一直停在
+`working`(绿灯)直到 `working_max_minutes`(默认 12 小时)才过期,而一个
+已关闭的 `waiting`/`bg_done` 会话则会一直挂着,直到被挂件自身的过期/丢弃
+判定处理掉。`SessionEnd` 直接在源头堵上了这个缺口:会话一关闭,它的 sid
+文件立刻就没了,挂件下一次轮询就不会再把它算进任何一盏灯。尽力而为、
+静默处理:sid 文件/内部记录文件已经不存在(本来就已经没了,或者从来
+没写过)时是空操作,不是错误——与其他每个事件相同的绝不抛错契约。
 
 **绝不抛错契约**:每一次文件系统写入、每一次子进程调用,以及整条 JSON
 解析/合并/写入的路径都被包裹起来,失败时静默处理。脚本总是以退出码 `0`
@@ -202,7 +222,9 @@ ${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json
 
 对这个文件的读写都由一把基于 `flock` 的排它锁保护(`agents/<sid>.lock`),
 这样一连串近乎同时发生的 `SubagentStart`/`SubagentStop` 调用就不会在加减
-计数时发生竞态丢失。
+计数时发生竞态丢失。`SessionEnd` 会删除这个文件以及它的 `.lock` 文件
+(尽力而为,若已经不存在则静默跳过)——见上文"`SessionEnd`——删除 sid
+文件"。
 
 两个 hook 变体还会把每个事件的原始载荷追加写入一份共享日志:
 `${TMPDIR:-/tmp}/claude-beacon/debug.log`(WSL)/
@@ -212,9 +234,10 @@ ${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json
 ## 两个 hook 变体的对等关系
 
 `adapters/claude/hook.sh`(WSL)和 `adapters/claude/hook.ps1`(原生 Windows)都完整
-实现了上面的全部事件集合和状态机——同样的 7 个事件、同样的
-`working`/`waiting`/`bg_done` 三态、同样的转换表、同样的 `main_turn` + 活跃
-子任务计数记录、同样的绝不抛错保证。以下是两者在实现机制上(而非行为上)
+实现了上面的全部事件集合和状态机——同样的 8 个事件、同样的
+`working`/`waiting`/`bg_done` 三态外加 `reason` 限定符、同样的转换表、同样的
+`main_turn` + 活跃子任务计数记录、同样的"`SessionEnd` 删除 sid 文件"语义、
+同样的绝不抛错保证。以下是两者在实现机制上(而非行为上)
 必然不同的几处说明:
 
 | 关注点 | `hook.sh`(bash) | `hook.ps1`(PowerShell) |
@@ -223,6 +246,7 @@ ${TMPDIR:-/tmp}/claude-beacon/agents/<sid>.json
 | 解析 `C:\Users\<user>\...` | 依次尝试 `cmd.exe`/`powershell.exe`/`wslpath`,缓存到 `${TMPDIR}/claude-beacon/winprofile.cache` | 直接使用 `$env:USERPROFILE`——不需要跨系统解析,本来就已经在 Windows 上 |
 | sid 文件写入位置 | `/mnt/c/Users/<user>/.beacon/sessions/<sid>.json` | `%USERPROFILE%\.beacon\sessions\<sid>.json`——与挂件轮询的是同一个文件、同一个目录 |
 | `who` 判别逻辑 | `agent_type` 或仓库目录名 + `#<sid 最后 4 位>` | 逻辑完全相同,同样的载荷会得到逐字节相同的结果 |
+| `SessionEnd` 的删除方式 | Python 引擎里的 `os.remove()`,作用于 sid 文件 + `agents/<sid>.json` + `agents/<sid>.lock` | `Remove-Item -Force -ErrorAction SilentlyContinue`,作用于 sid 文件 + `agents/<sid>.json`(没有单独的锁文件——PowerShell 一侧用的是命名 `Mutex`,不是锁文件,所以没有额外要删的东西) |
 | 每会话内部记录(`main_turn` + 活跃子任务集合) | `${TMPDIR}/claude-beacon/agents/<sid>.json` 下的 JSON 文件 | 相同的结构,相同的位置,只是在 `$env:TEMP\claude-beacon\agents\<sid>.json` 下 |
 | 对该记录文件的跨进程锁 | 对 `agents/<sid>.lock` 使用 `flock` | 一个命名的、跨进程的 `System.Threading.Mutex`(`Global\BeaconAgentState_<sid>`)——原生 Windows 上等价的排它锁保证 |
 | sid 文件的原子写入 | 临时文件 + `os.replace` | 临时文件 + `Move-Item -Force`——同样的"同一文件系统内 rename"保证 |

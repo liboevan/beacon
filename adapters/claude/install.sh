@@ -26,16 +26,19 @@
 #      direct replacement for the old hook/install.sh "dev-iteration
 #      quick-bind" path (see docs/install.md) -- same idempotent/merge/backup
 #      guarantees, same absolute-repo-path binding, just retargeted at the
-#      new file. Binds all 7 events (UserPromptSubmit / Notification / Stop
-#      / SubagentStart / SubagentStop / PreToolUse / PostToolUse) -- the OLD
-#      hook/install.sh only ever bound 3 (it predates SubagentStart/
-#      SubagentStop's addition to the hook and was never updated); --dev now
-#      covers the full set the adapter actually handles, matching
-#      production's --dev-less path. PreToolUse/PostToolUse are the v2
-#      wrap-up Pass B keep-alive (see hook.sh's OP_MAP "touch" mapping and
-#      adapters/claude/README.md "Keep-alive"). See adapters/README (if any)
-#      / the v2 wrap-up notes for why this was widened rather than left as a
-#      silent gap.
+#      new file. Binds all 8 events (UserPromptSubmit / Notification / Stop
+#      / SubagentStart / SubagentStop / PreToolUse / PostToolUse /
+#      SessionEnd) -- the OLD hook/install.sh only ever bound 3 (it predates
+#      SubagentStart/SubagentStop's addition to the hook and was never
+#      updated); --dev now covers the full set the adapter actually handles,
+#      matching production's --dev-less path. PreToolUse/PostToolUse are the
+#      v2 wrap-up Pass B keep-alive (see hook.sh's OP_MAP "touch" mapping and
+#      adapters/claude/README.md "Keep-alive"). SessionEnd is the
+#      closed-session zombie fix (see hook.sh's OP_MAP "session_end" mapping)
+#      -- fires when a Claude Code session closes/exits, deleting that
+#      session's sid file so a closed session never lingers lit. See
+#      adapters/README (if any) / the v2 wrap-up notes for why this was
+#      widened rather than left as a silent gap.
 #
 # THIS SCRIPT IS PROVIDED BUT IS NOT RUN AS PART OF BUILDING BEACON.
 set -euo pipefail
@@ -141,7 +144,7 @@ def has_other(groups):
 
 
 warned = []
-for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse"):
+for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse", "SessionEnd"):
     groups = cfg["hooks"].get(event)
     if not isinstance(groups, list):
         groups = []

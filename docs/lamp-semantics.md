@@ -84,6 +84,34 @@ sid 文件的 `state` 字段永远精确地是 `working` / `waiting` / `bg_done`
 会写入 `waiting`;如果这时一个仍在收尾的子任务随后完成、耗尽了最后一个活跃
 名额,那次 `SubagentStop` 会写入 `bg_done`,覆盖掉片刻之前写下的 `waiting`。
 
+## `reason`:限定一个会话*为什么*是 `waiting`
+
+`waiting`(红灯)其实可能代表两种截然不同的情况——一个用户此刻必须回应的
+回合中途权限/输入请求,或者只是一次"回合刚刚结束,轮到你了"的例行提醒——
+sid 文件的 `reason` 字段(见 [`event-schema.md`](event-schema.md)"reason")
+把它们区分开来,这纯粹是 adapter 侧的逻辑,只取决于*是哪个事件写下了这次
+`waiting`*:
+
+| 写下 `waiting` 的事件 | `reason` |
+|------------------------------|----------|
+| `Notification` 且 `main_turn == working`(一次真正的回合中途请求) | `"permission"` |
+| `Stop` 且活跃计数为 0(回合刚结束,什么都没在跑) | `"phase_done"` |
+| `Notification` 且 `main_turn == ended` 且计数为 0(回合已结束之后的一次空闲提醒) | `"phase_done"` |
+
+任何决定非 `waiting` 状态(`working` 或 `bg_done`——`turn_start`、
+`subagent_start`、`subagent_stop`,以及 `notify`/`turn_end` 里判定为
+`working` 的分支)的写入都会把 `reason` 清空为 `""`——一旦会话离开
+`waiting`,它就绝不会从上一条 `waiting` 记录里延续下来。`touch`
+(`PreToolUse`/`PostToolUse` 保活)完全不碰 `reason`,和它不拥有的其他
+字段一样,因为它本来就不改变 `state`。两个 hook 变体(`hook.sh`/
+`hook.ps1`)对这个字段的计算和写入完全一致。
+
+**截至这次改动,这仍然只是 adapter 侧的事情。** 三盏灯的模型本身没有变——
+`reason` 只是限定一个 `waiting` 会话*属于哪一种*红灯,并不会新增第 4 盏灯,
+也不会改变哪盏灯被点亮。挂件自己的 `LampReducer` 目前还不读取这个字段
+(给"permission"和"phase_done"两种红灯做出不同的悬停标签或视觉效果是一个
+已记录、可行的后续方向——见下文"未来可能的增强"——这里没有实现)。
+
 ## 效果呈现(挂件端)
 
 `windows/beacon-widget/LampReducer.cs` 会把每个会话文件的 `state`(加上配置)
@@ -109,6 +137,12 @@ sid 文件的 `state` 字段永远精确地是 `working` / `waiting` / `bg_done`
 
 - **红灯随输入清除**:一旦你响应了,下一次 `UserPromptSubmit` 就会写入
   `working`,该会话在挂件下一次轮询时就会退出红灯的统计范围。
+- **任何一盏灯都会随会话关闭而清除**:`SessionEnd`(见
+  [`event-schema.md`](event-schema.md)"`SessionEnd`——删除 sid 文件")会
+  直接删除 sid 文件,无论它当时处于哪种状态——一个已关闭的会话会在挂件
+  下一次轮询时就退出它原本所在的那个统计范围,和 `working` 的
+  `working_max_minutes` 过期判定或 `waiting`/`bg_done` 的 `stale_minutes`
+  最终会做的事情一样,只是立即发生,而不是等一个计时器。
 - **黄灯在新提示词出现或过期之前一直保持**:没有基于挂钟时间的自动衰减。
   一个 `bg_done` 会话会一直保持常亮,直到它要么离开 `bg_done`(一次新的
   `UserPromptSubmit` 把它翻回 `working`),要么过期(`stale_minutes`,不再
@@ -706,5 +740,10 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 - **以错误退出的子任务**:目前 `exit_reason == "error"` 的 `SubagentStop`
   与正常完成一视同仁(同样写 `bg_done`,黄灯)。为失败的后台子任务设计一个
   独立的信号(例如专门的红色/等待条件)是一个合理的未来增强方向,目前尚未
+  实现。
+- **挂件消费 `reason`**:sid 文件的 `reason` 字段(见上文"`reason`:限定
+  一个会话*为什么*是 `waiting`")两个 hook 变体都已经在写,但 `LampReducer`
+  尚未读取——为"permission"和"phase_done"这两种 `waiting` 分别做出不同的
+  悬停标签,或是略有区别的红灯效果,是一个合理的未来增强方向,目前尚未
   实现。
 </content>

@@ -48,28 +48,55 @@ worked examples. In short:
   favor of just `working`/`waiting`; it's the whole reason Beacon has three
   lights instead of two.
 
-## The 6 generic lifecycle ops
+## The 7 generic lifecycle ops
 
 The shared engine (`adapters/_lib/beacon_adapter_engine.py`, or its
 PowerShell twin `Invoke-BeaconAdapterEvent` in `beacon-adapter.ps1`) exposes
-six ops. Map your tool's own lifecycle events onto whichever of these
+seven ops. Map your tool's own lifecycle events onto whichever of these
 actually apply -- most tools will have some subset, not necessarily all
-six (a tool with no subagent/subtask concept just never emits
-`subagent_start`/`subagent_stop`, and always sees count==0; `touch` is
-optional -- see "Keep-alive pattern" below):
+seven (a tool with no subagent/subtask concept just never emits
+`subagent_start`/`subagent_stop`, and always sees count==0; `touch` and
+`session_end` are both optional -- see "Keep-alive pattern" below and
+"session_end" in the table):
 
 | Op | When to call it | What it does |
 |----|-------------------|----------------|
-| `turn_start` | Your tool begins processing a new user request. | Marks `main_turn=working`, sets `state=working`, sets `task` from the request text (or preserves the existing one if you flag it as tool-internal noise -- see `task_opaque` below). Clears any prior `waiting`/`bg_done`. |
-| `notify` | Your tool needs human input/attention RIGHT NOW (mid-turn) or is idly nudging that it's still waiting. | Computes `waiting` vs `working` from whether it's mid-turn and whether a subtask is still active -- see `docs/lamp-semantics.md`'s Notification row for the exact rule, including the bg_done-persists-through-idle-notifications guard. |
-| `turn_end` | Your tool finishes processing the current request. | Marks `main_turn=ended`. `state` becomes `waiting` if nothing's still running, else stays `working`. Sets `msg` from a short summary/last-output snippet. |
-| `subagent_start` | A background subtask begins. | Adds it to the active count; `state` stays/becomes `working`. |
-| `subagent_stop` | A background subtask ends. | Removes it from the count; `state` becomes `bg_done` if that was the last one AND the main turn already ended, else `working`. |
-| `touch` | Any mid-turn activity signal your tool has that ISN'T one of the ops above (e.g. a tool-call/step event) -- see "Keep-alive pattern" below. | Re-stamps `ts` to now on the EXISTING session record. Never creates a new record, never changes `state`/`who`/`cwd`/`task`/`msg` -- a silent no-op if no record exists yet for this `sid`. Never toasts. |
+| `turn_start` | Your tool begins processing a new user request. | Marks `main_turn=working`, sets `state=working`, sets `task` from the request text (or preserves the existing one if you flag it as tool-internal noise -- see `task_opaque` below). Clears any prior `waiting`/`bg_done`, and clears `reason` (see below). |
+| `notify` | Your tool needs human input/attention RIGHT NOW (mid-turn) or is idly nudging that it's still waiting. | Computes `waiting` vs `working` from whether it's mid-turn and whether a subtask is still active -- see `docs/lamp-semantics.md`'s Notification row for the exact rule, including the bg_done-persists-through-idle-notifications guard. When it writes `waiting`, also sets `reason` -- `"permission"` for a genuine mid-turn ask, `"phase_done"` for an idle nudge after the turn already ended. |
+| `turn_end` | Your tool finishes processing the current request. | Marks `main_turn=ended`. `state` becomes `waiting` (with `reason="phase_done"`) if nothing's still running, else stays `working` (`reason` cleared). Sets `msg` from a short summary/last-output snippet. |
+| `subagent_start` | A background subtask begins. | Adds it to the active count; `state` stays/becomes `working`, `reason` cleared. |
+| `subagent_stop` | A background subtask ends. | Removes it from the count; `state` becomes `bg_done` if that was the last one AND the main turn already ended, else `working` -- either way `reason` is cleared (it only ever qualifies `waiting`). |
+| `touch` | Any mid-turn activity signal your tool has that ISN'T one of the ops above (e.g. a tool-call/step event) -- see "Keep-alive pattern" below. | Re-stamps `ts` to now on the EXISTING session record. Never creates a new record, never changes `state`/`who`/`cwd`/`task`/`msg`/`reason` -- a silent no-op if no record exists yet for this `sid`. Never toasts. |
+| `session_end` | Your tool's session/conversation closes or exits (if your tool's harness has an equivalent lifecycle hook -- optional, see "Closing the loop: session_end" below). | Deletes the sid file AND this session's private bookkeeping (best-effort, silent no-op if either is already gone). A closed session should contribute to no lamp at all. Never toasts, never writes a record. |
 
 If your tool has no notion of "subtasks" at all, you simply never call
 `subagent_start`/`subagent_stop` -- the count stays 0 forever and the state
 machine degrades gracefully to a plain working/waiting toggle.
+
+## `reason`: qualifying *why* a session is `waiting`
+
+`waiting` (red) can mean two different things -- a genuine mid-turn
+permission/input ask, or a routine "the turn just ended, your move" -- and
+the sid file's `reason` field distinguishes them (see
+`docs/event-schema.md` "reason" for the full field reference). Only `notify`
+and `turn_end` ever set it to a non-empty value (`"permission"` or
+`"phase_done"`); every other op that decides a state (`turn_start`,
+`subagent_start`, `subagent_stop`) clears it to `""`, since `reason` only
+ever qualifies `waiting`. `touch` leaves it untouched, same as every other
+field it doesn't own.
+
+## Closing the loop: `session_end`
+
+If your tool's harness fires a hook/callback when a session/conversation
+closes or exits (Claude Code's is `SessionEnd`), bind it to `session_end` --
+this is the fix for the "closed session stays lit" zombie: without it, a
+session killed mid-turn stays `working` until the widget's generous
+`working_max_minutes` safety cap, and a closed `waiting`/`bg_done` session
+lingers until it goes stale/is dropped. `session_end` deletes the sid file
+immediately instead, so a closed session contributes to no lamp at all, the
+moment it closes. If your tool has no such lifecycle hook, you simply never
+call this op -- the session falls back to the existing staleness cutoffs,
+same as before this op existed.
 
 ## Keep-alive pattern: `touch`
 

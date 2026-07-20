@@ -53,10 +53,10 @@ bash install/install-serve.sh
 bash install/install-adapter.sh claude
 # 做的事情:拷贝 adapters/_lib/*(共享核心)和 adapters/claude/hook.*
 # 到 $BEACON_HOME/bin/adapters/,然后跑 adapters/claude/install.sh 把
-# ~/.claude/settings.json 的 7 个事件(UserPromptSubmit/Notification/Stop/
-# SubagentStart/SubagentStop/PreToolUse/PostToolUse——后两个是保活
-# keep-alive,见 adapters/claude/README.md"Keep-alive")合并绑定到装好的
-# hook.sh 路径。
+# ~/.claude/settings.json 的 8 个事件(UserPromptSubmit/Notification/Stop/
+# SubagentStart/SubagentStop/PreToolUse/PostToolUse/SessionEnd——中间两个
+# 是保活 keep-alive,见 adapters/claude/README.md"Keep-alive";SessionEnd
+# 是已关闭会话的僵尸问题修复)合并绑定到装好的 hook.sh 路径。
 #
 # 如果这台主机还跑另一个 agent 工具,再跑一次:
 #   bash install/install-adapter.sh <another-tool>

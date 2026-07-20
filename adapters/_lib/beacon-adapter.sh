@@ -23,7 +23,7 @@
 # argument to beacon_lib_process_event:
 #
 #   {
-#     "op": "turn_start|notify|turn_end|subagent_start|subagent_stop",
+#     "op": "turn_start|notify|turn_end|subagent_start|subagent_stop|touch|session_end",
 #     "sid": "<session id>",
 #     "cwd": "<absolute working dir, or "" -- turn_start/notify/turn_end>",
 #     "label": "<who-label BEFORE the ' #<sid tail>' suffix -- turn_start/notify/turn_end>",
@@ -35,15 +35,20 @@
 #     "exit_reason": "<subagent exit reason, or "" -- subagent_stop only>"
 #   }
 #
+# `session_end` needs no extra fields beyond "sid" -- it deletes the sid file
+# and this session's private bookkeeping (see beacon_adapter_engine.py's own
+# "session_end" handler), it never writes a record.
+#
 # Field-length limits (task truncated to ~40 chars, msg to ~110 with an
 # ellipsis) and the whole working/waiting/bg_done state machine are the
 # shared engine's job (beacon_adapter_engine.py) -- an adapter never
 # truncates these itself, it just hands over the raw text.
 #
 # --- The record schema (what ends up in ~/.beacon/sessions/<sid>.json) -----
-# sid, source, host, who, task, state, ts, cwd, msg -- see
-# docs/event-schema.md "The per-session sid file (the contract)". Unchanged
-# by this refactor.
+# sid, source, host, who, task, state, reason, ts, cwd, msg -- see
+# docs/event-schema.md "The per-session sid file (the contract)". `reason`
+# qualifies a `waiting` record only ("permission" or "phase_done"); every
+# other state clears it to "".
 #
 # NEVER-RAISE CONTRACT: every function below is best-effort; failures are
 # swallowed and never propagate to the calling adapter's `exit 0`.

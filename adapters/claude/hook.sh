@@ -2,8 +2,10 @@
 # Beacon hook -- Claude Code (WSL) adapter.
 #
 # Bound to UserPromptSubmit / Notification / Stop / SubagentStart /
-# SubagentStop / PreToolUse / PostToolUse (the last two are the v2 wrap-up
-# Pass B keep-alive -- see "touch" in the OP_MAP below). This is the ONLY
+# SubagentStop / PreToolUse / PostToolUse / SessionEnd (the middle two of
+# those are the v2 wrap-up Pass B keep-alive -- see "touch" in the OP_MAP
+# below; SessionEnd is the session-close zombie fix -- see "session_end" in
+# the shared engine). This is the ONLY
 # tool-aware file in this chain (together
 # with hook.ps1, its native-Windows counterpart, and _lib/beacon-adapter.sh's
 # `task_opaque`/system-injected-prompt awareness of Claude's own quirk --
@@ -76,14 +78,17 @@ if not isinstance(d, dict):
 
 event = d.get("hook_event_name", "")
 
-# Claude Code's 7 hook events -> the shared lib's ops. PreToolUse/PostToolUse
+# Claude Code's 8 hook events -> the shared lib's ops. PreToolUse/PostToolUse
 # both map to the generic "touch" keep-alive op (v2 wrap-up Pass B -- see
 # adapters/_lib/beacon_adapter_engine.py's own "touch" handler and
 # adapters/claude/README.md "Keep-alive"): a long "working" turn is long
 # because it's calling tools, so re-stamping `ts` on every tool call keeps a
 # genuinely-active session fresh without any background process, without
 # ever fabricating a state transition (touch only ever re-stamps `ts` on
-# whatever state already on file).
+# whatever state already on file). SessionEnd maps to "session_end" -- the
+# closed-session zombie fix: a session that's gone should contribute to no
+# lamp at all, see adapters/_lib/beacon_adapter_engine.py's own
+# "session_end" handler.
 OP_MAP = {
     "UserPromptSubmit": "turn_start",
     "Notification": "notify",
@@ -92,6 +97,7 @@ OP_MAP = {
     "SubagentStop": "subagent_stop",
     "PreToolUse": "touch",
     "PostToolUse": "touch",
+    "SessionEnd": "session_end",
 }
 op = OP_MAP.get(event)
 if not op:

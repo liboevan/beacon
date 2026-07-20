@@ -59,9 +59,10 @@ bash install/install-adapter.sh claude
 # What it does: copies adapters/_lib/* (the shared core) and
 # adapters/claude/hook.* into $BEACON_HOME/bin/adapters/, then runs
 # adapters/claude/install.sh, which merges/binds ~/.claude/settings.json's
-# 7 events (UserPromptSubmit/Notification/Stop/SubagentStart/SubagentStop/
-# PreToolUse/PostToolUse -- the last two are the keep-alive, see
-# adapters/claude/README.md "Keep-alive") to the installed hook.sh path.
+# 8 events (UserPromptSubmit/Notification/Stop/SubagentStart/SubagentStop/
+# PreToolUse/PostToolUse/SessionEnd -- the middle two are the keep-alive, see
+# adapters/claude/README.md "Keep-alive"; SessionEnd is the closed-session
+# zombie fix) to the installed hook.sh path.
 #
 # If this host also runs another agent tool, run it again:
 #   bash install/install-adapter.sh <another-tool>

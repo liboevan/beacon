@@ -63,7 +63,7 @@ adapters/
 │                         "hook_event_name"——只消费一份工具无关的"归一化
 │                         envelope"(见 beacon-adapter.sh 文件头的契约说明)。
 ├── claude/               Claude Code 的 adapter——hook.sh/hook.ps1(把 Claude
-│                         Code 自己的 7 个事件翻译成 _lib 认识的
+│                         Code 自己的 8 个事件翻译成 _lib 认识的
 │                         envelope,唯一存放 Claude 专属逻辑的地方,例如
 │                         `<task-notification>` 系统注入提示词的忽略规则)、
 │                         install.sh/uninstall.sh(settings.json 绑定)、
