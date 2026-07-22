@@ -89,6 +89,53 @@ management) stays the producer's responsibility — today that responsibility
 actually lives in the widget's `SessionStore.Load(..., deleteExpired: true)`
 (the local-dir consumer path); `beacon-serve` plays no part in it.
 
+## Pid-liveness reaper
+
+**The bug this fixes**: a `working` session is governed by the widget's own
+generous `working_max_minutes` safety cap (default 720 min / 12h — see
+[`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware staleness"), not
+the short `stale_minutes`/`drop_minutes`. If the Claude Code process owning a
+session is suspended (e.g. `kill -STOP`/Ctrl-Z, proc state `T`) or killed
+outright (`kill -9`), it never gets the chance to fire `SessionEnd`, so its
+sid file is never deleted and the record just sits at `state: "working"` —
+pinning the widget's green lamp for up to 12h even though nothing is
+actually running.
+
+**The fix**: `load_sessions()` applies a liveness filter before returning
+records to the handler. A `working` record is **omitted from the `/sessions`
+response** (never deleted from disk — the read-only contract above is
+unchanged) when ALL of:
+
+- `state == "working"`
+- the record carries an integer `pid`
+- this host has `/proc` (Linux/WSL — pids are meaningless without it)
+- the record's `host` matches this server's own `socket.gethostname()` (pids
+  are only meaningful on the host that produced them — a record from another
+  host is never reaped, regardless of its pid)
+
+...and `pid` is judged NOT alive: no `/proc/<pid>` (process is gone), or its
+`/proc/<pid>/stat` state is `Z`/`T`/`t` (zombie, or stopped/suspended), or a
+`pid_start` on the record doesn't match the pid's current starttime (the pid
+was reused by an unrelated process since the record was written).
+
+Every other record — pid-less, non-`working`, from another host, or served
+on a non-Linux host — passes through completely unchanged. Any error while
+checking one record **fails open**: the record is kept rather than hidden,
+so a parse hiccup can never make a genuinely live/red/waiting session
+disappear from the widget's view.
+
+Producer side: `pid`/`pid_start` are written by `adapters/claude/hook.sh`
+(Linux/WSL only, via a `/proc` ancestry walk to the owning `claude` process —
+see [`event-schema.en.md`](event-schema.en.md) "pid"/"pid_start") and
+persisted by the shared engine's `write_sid()`. `hook.ps1` (native Windows)
+does not implement this yet, so Windows-produced records simply lack `pid`
+and are never reaped — safe, unchanged behavior.
+
+**Toggle**: `$BEACON_SERVE_REAP` (default on; `0`/`false`/`off` disables the
+reaper, serving every record exactly as read off disk) or the `--no-reap`
+CLI flag (equivalent to setting the env var to `off` for the whole run).
+Implemented in `serve/beacon_serve.py`'s `_pid_alive`/`reap_dead_sessions`.
+
 ## Usage
 
 ```bash
@@ -125,6 +172,7 @@ outside the installer, gated on Evan's explicit approval.
 | `--port` | `BEACON_SERVE_PORT` | `7691` | bind port |
 | `--token` | `BEACON_SERVE_TOKEN` | *(unset)* | bearer token, highest precedence |
 | `--token-file` | `BEACON_SERVE_TOKEN_FILE` | `~/.beacon/token` | read the bearer token from a file — the **single source of truth**; overridden by `--token`/`$BEACON_SERVE_TOKEN` if set. If neither is available, a random ephemeral token is generated and printed once at startup |
+| `--no-reap` | `BEACON_SERVE_REAP` (`0`/`false`/`off`) | reaper on | disables the pid-liveness reaper for this run — serves every record exactly as read off disk, including a `working` record whose owning process has died/been suspended. See "Pid-liveness reaper" above |
 
 CLI flags win over environment variables; `--token`/`$BEACON_SERVE_TOKEN` wins over `--token-file`.
 

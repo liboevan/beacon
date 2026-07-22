@@ -29,6 +29,13 @@ Contract
   independently and a parse failure just skips that one file for this
   request (mirrors SessionStore.cs's per-file try/catch tolerance for the
   hook's atomic temp-file-then-rename writes).
+- Pid-liveness reaper (v2 wrap-up -- see docs/serve.md "Pid-liveness
+  reaper"): a `working` record whose owning process has died, been
+  suspended, or been reused by a different process is FILTERED OUT of the
+  response -- never deleted. This keeps a suspended/killed session from
+  pinning the widget's green lamp for up to `working_max_minutes`. Toggle:
+  $BEACON_SERVE_REAP (default on; "0"/"false"/"off" disables it, or pass
+  --no-reap). See `_pid_alive`/`reap_dead_sessions` below.
 - Bind: host+port are configurable. This module's own --host default stays
   127.0.0.1 (loopback only) -- a safe default for a bare manual run. The
   INSTALLED service (install/install-producer.sh's systemd unit) binds
@@ -124,14 +131,111 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "or $BEACON_SERVE_TOKEN_FILE). This is the single source of truth for the "
         "token; --token/$BEACON_SERVE_TOKEN override it if set.",
     )
+    parser.add_argument(
+        "--no-reap",
+        action="store_true",
+        help="disable the pid-liveness reaper for this run (equivalent to "
+        "$BEACON_SERVE_REAP=off) -- serves every record as-is, including a "
+        "`working` record whose owning process has died/been suspended. "
+        "When omitted, the reaper follows $BEACON_SERVE_REAP (default on).",
+    )
     return parser.parse_args(argv)
+
+
+def _pid_alive(pid: int, pid_start: str | None) -> bool:
+    """True if `pid` is currently a live, running (not zombie/stopped) Linux
+    process, and -- when `pid_start` is given -- its /proc starttime still
+    matches (guarding against the pid having been reused by an unrelated
+    process since the record was written).
+
+    Any exception here (other than the expected "no such pid" case) is left
+    to propagate to the caller, which fails OPEN -- see reap_dead_sessions:
+    a parse hiccup must never hide a genuinely live session."""
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return False  # process is gone
+    # comm (field 2) can itself contain ')'/spaces -- split on the LAST ')'
+    # to reliably reach the fixed-format fields that follow it. After that
+    # split: index0=state (field 3), index19=starttime (field 22).
+    after = raw.rsplit(")", 1)[1].split()
+    state = after[0]
+    starttime = after[19]
+    if state in ("Z", "T", "t"):
+        return False  # zombie, or stopped/suspended (e.g. Ctrl-Z / SIGSTOP)
+    if pid_start is not None and str(pid_start) != starttime:
+        return False  # pid reused by a different process since the record was written
+    return True
+
+
+def _should_consider_reap(rec: dict) -> bool:
+    """Only consider reaping a record when it's plausible we can trust a
+    liveness check for it at all -- see reap_dead_sessions for the exact
+    conditions this encodes."""
+    if rec.get("state") != "working":
+        return False
+    pid = rec.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool):
+        return False
+    if not os.path.isdir("/proc"):
+        return False  # pids are only meaningful on a host with /proc (Linux/WSL)
+    if rec.get("host") != socket.gethostname():
+        return False  # never reap a record produced on a different host
+    return True
+
+
+def _reap_enabled() -> bool:
+    val = os.environ.get("BEACON_SERVE_REAP")
+    if val is None:
+        return True
+    return val.strip().lower() not in ("0", "false", "off")
+
+
+def reap_dead_sessions(records: list[dict]) -> list[dict]:
+    """The pid-liveness reaper (v2 wrap-up -- see docs/serve.md
+    "Pid-liveness reaper" and docs/lamp-semantics.md "State-aware
+    staleness"). FILTERS a `working` record out of the returned list when
+    its owning process is no longer alive/running on this host -- never
+    mutates or deletes anything on disk; this only changes what one request
+    gets back. Toggle: $BEACON_SERVE_REAP (default on; "0"/"false"/"off"
+    disables it, serving every record as-is).
+
+    Reap conditions -- a record is dropped only when ALL of:
+      - state == "working"
+      - it carries an integer `pid`
+      - this host has /proc (Linux/WSL)
+      - its `host` matches this server's own hostname (pids from another
+        host are never meaningful here)
+    ...AND `_pid_alive` says the pid is not alive (gone, zombie, stopped/
+    suspended, or reused by a different process per `pid_start`).
+
+    Every other record (pid-less, non-`working`, another host, or any
+    record on a non-Linux host) passes through unchanged. Any error while
+    checking one record fails OPEN -- the record is kept, never hidden, on
+    a parse hiccup."""
+    if not _reap_enabled():
+        return records
+    kept: list[dict] = []
+    for rec in records:
+        try:
+            if _should_consider_reap(rec) and not _pid_alive(rec["pid"], rec.get("pid_start")):
+                continue  # working + dead/suspended/reused pid -- omit from this response
+        except Exception:
+            pass  # fail-open: never hide a live session because of a parse hiccup
+        kept.append(rec)
+    return kept
 
 
 def load_sessions(sessions_dir: str) -> list[dict]:
     """Best-effort read of every *.json in sessions_dir. A missing
     directory, an unreadable file, or a malformed/half-written JSON file is
     silently skipped -- this must never raise, matching the same
-    never-crash contract the hook and the widget's SessionStore share."""
+    never-crash contract the hook and the widget's SessionStore share.
+
+    Also applies the pid-liveness reaper (reap_dead_sessions) before
+    returning -- filter-only, read-only contract preserved (see module
+    docstring "Read-only")."""
     records: list[dict] = []
     try:
         if not os.path.isdir(sessions_dir):
@@ -157,7 +261,7 @@ def load_sessions(sessions_dir: str) -> list[dict]:
             continue
         if isinstance(rec, dict):
             records.append(rec)
-    return records
+    return reap_dead_sessions(records)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -229,6 +333,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.no_reap:
+        # Equivalent to $BEACON_SERVE_REAP=off -- reap_dead_sessions() reads
+        # this env var fresh on every request, so setting it once here
+        # before serve_forever() is sufficient for the whole run.
+        os.environ["BEACON_SERVE_REAP"] = "off"
 
     token = args.token
     if not token and args.token_file:

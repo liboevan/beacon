@@ -244,6 +244,22 @@ tools stays fresh on its own, without ever needing the `working_max_minutes`
 safety net -- that cap only ever matters when the hook has genuinely crashed
 or `Stop` never fired at all.
 
+**The pid-liveness reaper (complementary, not a replacement)**: even with
+the above, a session whose Claude Code process is suspended (`kill -STOP`,
+proc state `T`) or killed (`kill -9`) never gets to fire `SessionEnd`, so it
+would otherwise sit at `working` (green) for the full `working_max_minutes`
+window even though nothing is actually running. `serve/beacon_serve.py`
+catches this immediately instead of waiting on that safety net: it filters a
+`working` record out of the `/sessions` response the moment its owning
+process is found to be dead, a zombie, stopped/suspended, or reused by an
+unrelated process (via `pid`/`pid_start`, written by `hook.sh` on
+Linux/WSL — see [`event-schema.en.md`](event-schema.en.md) "pid"/"pid_start"
+and [`serve.en.md`](serve.en.md) "Pid-liveness reaper"). This is filter-only
+(never deletes the sid file) and pid-less/Windows/cross-host records are
+never affected, so `working_max_minutes` remains the safety net for every
+case the reaper can't see (Windows producers, or a hook that crashed before
+ever writing a pid).
+
 ## Lamp effects (v2 polish)
 
 On top of the off/solid/blink model above, 4 additional effects layer in,

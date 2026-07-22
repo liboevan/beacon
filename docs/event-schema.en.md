@@ -172,9 +172,15 @@ crossed a filesystem boundary) — there's no transport toggle for it.
   "reason": "permission|phase_done|",
   "ts": 1737000000,
   "cwd": "/home/dev/projects/myrepo",
-  "msg": "optional last-assistant snippet"
+  "msg": "optional last-assistant snippet",
+  "pid": 12345,
+  "pid_start": "11311697"
 }
 ```
+
+`pid`/`pid_start` are optional and Linux/WSL-producer-only (see the field
+reference below) -- omitted entirely on Windows records or when `hook.sh`
+couldn't resolve the owning `claude` process.
 
 | Field | Meaning |
 |-------|---------|
@@ -188,6 +194,8 @@ crossed a filesystem boundary) — there's no transport toggle for it.
 | `ts` | Unix seconds of the last write — the widget uses this for age/staleness: `working_max_minutes` for a `working` session, `stale_minutes`/`drop_minutes` for `waiting`/`bg_done` (see [`config.en.md`](config.en.md), [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware staleness"). `PreToolUse`/`PostToolUse` re-stamp this before/after every tool call without touching any other field |
 | `cwd` | Main session's working directory, as reported by the hook payload. Same authoritative-vs-fill rule as `who`: `UserPromptSubmit` always (re)writes it; `Notification`/`Stop` only fill it if absent; subagent/tool events never touch it |
 | `msg` | Optional. Populated on `Stop` with a ~110-char snippet of `last_assistant_message`. Untouched by every other event, so it always reflects the last completed turn |
+| `pid` | **v2 wrap-up addition, Linux/WSL producer only.** The pid of the `claude` process that owns this session, resolved by `hook.sh` walking `/proc` ancestry from itself up to the nearest ancestor whose `/proc/<pid>/comm` is `claude` (see "pid liveness" in `hook.sh`). Written to the record on every `write_sid()` call that carries it on the envelope, same invariant-per-process treatment as `source`/`host` -- but additive-only: when an event's envelope doesn't carry a pid (couldn't resolve one that time), the engine leaves whatever `pid` is already on file untouched rather than blanking it. Omitted entirely (not written as `null`) on Windows/`hook.ps1` records, or any Linux record where the ancestor walk failed -- see `hook.ps1`'s own parity-note comment. Consumed by `serve/beacon_serve.py`'s pid-liveness reaper (see [`serve.en.md`](serve.en.md)) to drop a `working` record whose owning process has died/been suspended; the widget itself does not read this field |
+| `pid_start` | **v2 wrap-up addition, Linux/WSL producer only.** The `pid`'s starttime (field 22, clock ticks, from `/proc/<pid>/stat` at the moment `hook.sh` resolved it), as a string -- a pid-reuse guard: if a later liveness check finds a live process at that pid but with a *different* starttime, it's a different process that happens to have been assigned the same pid, and the reaper treats the original session as dead. Same write/omit rules as `pid` above (present when the adapter could resolve it, left untouched when absent from a given event's envelope, never written when the adapter couldn't resolve a pid at all) |
 
 The hook writes each file via a temp-file-then-`rename` (atomic on the same
 filesystem), so the widget's poll never sees a half-written file — a

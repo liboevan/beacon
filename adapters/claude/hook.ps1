@@ -96,6 +96,16 @@ try {
     if ($agent) { $agent = $agent.Trim() }
     $label = if ($agent) { $agent } else { $proj }
 
+    # --- pid liveness (Linux/WSL-only for now) --------------------------------
+    # adapters/claude/hook.sh (the WSL counterpart) also stamps `session_pid`/
+    # `session_pid_start` onto the envelope by walking /proc, which
+    # serve/beacon_serve.py's pid-liveness reaper uses to drop a `working`
+    # record whose owning process died/was suspended (see
+    # docs/event-schema.md "pid"/"pid_start"). There is no Windows
+    # equivalent implemented here yet -- records this hook writes simply omit
+    # `pid`/`pid_start`, so the reaper always passes them through unchanged
+    # (safe, unchanged behavior; see docs/serve.md "Pid-liveness reaper").
+
     # --- source/host (v2 protocol additions) ---------------------------------
     $beaconSource = if ($env:BEACON_SOURCE) { $env:BEACON_SOURCE } else { "claude" }
     $beaconHost = $env:COMPUTERNAME

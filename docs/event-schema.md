@@ -159,9 +159,15 @@ profile 路径始终用于定位挂件的 `config.json`,即下文"toast 通知"�
   "reason": "permission|phase_done|",
   "ts": 1737000000,
   "cwd": "/home/dev/projects/myrepo",
-  "msg": "optional last-assistant snippet"
+  "msg": "optional last-assistant snippet",
+  "pid": 12345,
+  "pid_start": "11311697"
 }
 ```
+
+`pid`/`pid_start`是可选字段,**只有 Linux/WSL 生产者会写**(详见下文字段
+参考)——Windows 一侧的记录,或者 `hook.sh` 没能解析出 owning `claude`
+进程时,会完全省略这两个字段。
 
 | 字段 | 含义 |
 |-------|------|
@@ -175,6 +181,8 @@ profile 路径始终用于定位挂件的 `config.json`,即下文"toast 通知"�
 | `ts` | 最后一次写入的 Unix 秒数——挂件用它来判断年龄/是否过期。对 `working` 会话用 `working_max_minutes`;对 `waiting`/`bg_done` 用 `stale_minutes`/`drop_minutes`(见 [`config.md`](config.md)、[`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期")。`PreToolUse`/`PostToolUse` 会在每次工具调用前后重新盖这个戳,而不改变其他任何字段 |
 | `cwd` | 主会话的工作目录,取自 hook 载荷。与 `who` 遵循同样的"权威 vs 填充"规则:`UserPromptSubmit` 总会(重新)写入;`Notification`/`Stop` 只在缺失时填充;subagent/tool 事件从不碰它 |
 | `msg` | 可选。在 `Stop` 时填入 `last_assistant_message` 约 110 字符的片段。其他每个事件都不会改动它,因此它始终反映最近一个已完成回合的内容 |
+| `pid` | **wrap-up 新增字段,只有 Linux/WSL 生产者会写。** 拥有这个会话的 `claude` 进程 pid,由 `hook.sh` 从自身向上遍历 `/proc` 祖先链,找到最近一个 `/proc/<pid>/comm` 为 `claude` 的祖先解析得到(见 `hook.sh` 里的"pid liveness"注释)。凡是本次事件的 envelope 携带了这个字段,`write_sid()` 就会写入记录——与 `source`/`host` 同样的"每进程不变量"处理方式,但是**只增不减**:如果某次事件的 envelope 没带 pid(这次没能解析出来),引擎会保留文件里已有的 `pid` 不动,而不是把它清空。Windows/`hook.ps1` 写的记录,或者 Linux 上祖先链解析失败的那次事件,都会完全省略这个字段(不会写成 `null`)——见 `hook.ps1` 自己的对等关系说明注释。这个字段由 `serve/beacon_serve.py` 的 pid 存活性回收器消费(见 [`serve.md`](serve.md)),用来把一条 owning 进程已经死亡/被挂起的 `working` 记录过滤掉;挂件本身不读取这个字段 |
+| `pid_start` | **wrap-up 新增字段,只有 Linux/WSL 生产者会写。** `pid` 的启动时间(field 22,clock ticks,取自 `hook.sh` 解析那一刻的 `/proc/<pid>/stat`),以字符串形式存储——这是一个"pid 被复用"防护:如果后续某次存活性检查发现该 pid 上确实有一个活着的进程,但启动时间*不一样*,说明那是一个凑巧分到同一个 pid 的、完全不同的进程,回收器会把原来的会话判定为已死亡。写入/省略规则与 `pid` 完全一致(adapter 能解析出来时才有;某次事件的 envelope 没带就保留原值;adapter 压根解析不出 pid 时则从不写入) |
 
 hook 通过"先写临时文件,再 rename"(在同一文件系统上是原子操作)的方式写
 每个文件,因此挂件轮询时永远不会读到一个写了一半的文件——即便读到一个

@@ -146,6 +146,58 @@ def _is_system_prompt(p):
 
 envelope = {"op": op, "sid": sid, "cwd": cwd, "label": label}
 
+# --- pid liveness (v2 wrap-up -- see docs/event-schema.md "pid"/"pid_start"
+# and serve/beacon_serve.py's reaper). Walks /proc ancestry from THIS
+# process (the python interpreter running this heredoc) up through
+# beacon-adapter.sh -> hook.sh -> the owning `claude` process, so
+# beacon-serve can later tell whether that `claude` process is still alive
+# and drop a `working` record whose owner has died/been suspended instead of
+# pinning the green lamp for up to working_max_minutes. Linux/WSL-only (reads
+# /proc); best-effort and silent on any failure -- never-raise contract, this
+# only ever omits the two keys below, it never raises out of this block.
+def _find_claude_ancestor():
+    if not os.path.isdir("/proc"):
+        return None, None
+    pid = os.getpid()
+    for _ in range(64):  # generous bound against a pathological /proc chain
+        if pid <= 1:
+            return None, None
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                comm = f.read().strip()
+        except Exception:
+            return None, None
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                stat_raw = f.read()
+            # comm can itself contain ')'/spaces -- split on the LAST ')' to
+            # reliably reach the fixed-format fields after it (state, ppid,
+            # ..., starttime). state=index0/field3, ppid=index1/field4,
+            # starttime=index19/field22 (fields are 1-based; state is field 3).
+            after = stat_raw.rsplit(")", 1)[1].split()
+        except Exception:
+            return None, None
+        if comm == "claude":
+            try:
+                return pid, str(after[19])
+            except Exception:
+                return pid, None
+        try:
+            pid = int(after[1])
+        except Exception:
+            return None, None
+    return None, None
+
+
+try:
+    _claude_pid, _claude_pid_start = _find_claude_ancestor()
+    if _claude_pid is not None:
+        envelope["session_pid"] = _claude_pid
+        if _claude_pid_start is not None:
+            envelope["session_pid_start"] = _claude_pid_start
+except Exception:
+    pass
+
 if op == "turn_start":
     prompt = (d.get("prompt") or "").strip()
     envelope["raw_task"] = prompt

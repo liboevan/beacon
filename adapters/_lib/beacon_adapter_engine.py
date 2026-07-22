@@ -142,6 +142,23 @@ def write_sid(state, task=None, msg=None, identity=True, reason=None):
     # identity flag below.
     rec["source"] = os.environ.get("BEACON_SOURCE_NAME") or "claude"
     rec["host"] = os.environ.get("BEACON_HOST_NAME") or "unknown"
+    # pid liveness (v2 wrap-up -- see docs/event-schema.md "pid"/"pid_start"
+    # and serve/beacon_serve.py's reaper): same treatment as source/host
+    # above -- invariant per adapter process, unrelated to the `identity`
+    # flag -- but additive-only. The adapter (hook.sh) only puts these keys
+    # on the envelope when it could resolve the owning `claude` process
+    # (Linux/WSL only); when absent here, leave whatever pid/pid_start is
+    # already on file untouched rather than clobbering a good value with
+    # nothing (e.g. a later touch/notify event from an adapter that somehow
+    # couldn't resolve the pid this time must not blank out a pid a prior
+    # event already recorded).
+    if "session_pid" in env:
+        try:
+            rec["pid"] = int(env["session_pid"])
+        except Exception:
+            pass
+    if "session_pid_start" in env:
+        rec["pid_start"] = str(env["session_pid_start"])
     if identity:
         rec["who"] = who
         rec["cwd"] = cwd

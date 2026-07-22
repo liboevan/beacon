@@ -208,6 +208,21 @@ cutoff 判定"是否还算活跃"/"是否该删文件"——它改用一个独�
 新鲜——`working_max_minutes` 因此只会在 hook 真的崩溃/`Stop` 从未触发的
 极端情况下才起作用。
 
+**pid 存活性回收器(补充,而非替代)**:即便有了上面这些修复,如果拥有一个
+会话的 Claude Code 进程被挂起(`kill -STOP`,proc 状态变成 `T`)或者被杀死
+(`kill -9`),它依然没有机会触发 `SessionEnd`——不修的话,这个会话会一直停
+在 `working`(绿灯),直到 `working_max_minutes` 那个完整的窗口期用完为止,
+哪怕此刻什么都没在跑。`serve/beacon_serve.py` 不再依赖那个安全网慢慢兜底,
+而是立刻捕捉这种情况:一旦发现某条 `working` 记录的 owning 进程已经死亡、变
+成僵尸、停止/挂起,或者被一个不相关的进程复用了(通过 `pid`/`pid_start` 判
+断,这两个字段只由 Linux/WSL 上的 `hook.sh` 写入——见
+[`event-schema.md`](event-schema.md)"pid"/"pid_start"以及
+[`serve.md`](serve.md)"pid 存活性回收器"),就把它从 `/sessions` 响应里过滤
+掉。这只是过滤(从不删除 sid 文件本身),而且不影响没有 pid 的记录、
+Windows 产生的记录,或来自其他主机的记录——所以 `working_max_minutes` 依然
+是回收器看不到的那些情形(Windows 生产者,或者 hook 在写下 pid 之前就崩溃
+了)的安全网。
+
 ## 灯效增强(v2 polish)
 
 在上面"效果呈现"描述的 灭/常亮/闪烁 三态模型之上,又加了 4 个细分效果,

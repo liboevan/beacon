@@ -75,6 +75,50 @@ VPN、LAN),完全不属于 `beacon-serve` 及其安装脚本的范围。
 其实落在挂件的 `SessionStore.Load(..., deleteExpired: true)` 里(本地目录消
 费者路径);`beacon-serve` 完全不参与、也不需要参与这件事。
 
+## pid 存活性回收器(pid-liveness reaper)
+
+**修的是哪个 bug**:一个 `working` 会话由挂件自己那个宽松的
+`working_max_minutes` 安全上限(默认 720 分钟 = 12 小时——见
+[`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期")管辖,而不是短
+cutoff `stale_minutes`/`drop_minutes`。如果拥有这个会话的 Claude Code 进程被
+挂起(例如 `kill -STOP`/Ctrl-Z,proc 状态变成 `T`)或者直接被杀死
+(`kill -9`),它根本没有机会触发 `SessionEnd`,于是它的 sid 文件永远不会被
+删除,记录就一直停在 `state: "working"`——哪怕什么都没在跑,依然把挂件的
+绿灯钉在那里长达 12 小时。
+
+**修法**:`load_sessions()` 在把记录返回给 handler 之前,会先套一层存活性
+过滤器。一条 `working` 记录会**从 `/sessions` 响应里被省略**(绝不会从磁盘上
+删除——上文的只读契约不变),条件是以下**全部**满足:
+
+- `state == "working"`
+- 记录里带有一个整数类型的 `pid`
+- 这台主机有 `/proc`(Linux/WSL——没有 `/proc` 的话 pid 就没有意义)
+- 记录的 `host` 与这台服务器自己的 `socket.gethostname()` 一致(pid 只在
+  产生它的那台主机上才有意义——来自其他主机的记录,无论 pid 是什么,永远
+  不会被回收)
+
+……并且这个 `pid` 被判定为**不存活**:`/proc/<pid>` 不存在(进程已经没了),
+或者它的 `/proc/<pid>/stat` 状态是 `Z`/`T`/`t`(僵尸,或已停止/挂起),或者
+记录里的 `pid_start` 与该 pid 当前的启动时间不一致(这个 pid 在记录写入之后
+被一个不相关的进程复用了)。
+
+其余每一种记录——没有 pid 的、非 `working` 的、来自另一台主机的,或者服务
+跑在非 Linux 主机上的——都原样透传,不受任何影响。检查某一条记录时如果出
+现任何异常,一律**失败即保留(fail open)**:保留这条记录而不是把它藏起来,
+这样一次解析上的小故障绝不会让一个真正活着的、红灯/`waiting` 的会话从挂件
+的视野里凭空消失。
+
+生产者一侧:`pid`/`pid_start` 由 `adapters/claude/hook.sh` 写入(只限
+Linux/WSL,通过遍历 `/proc` 祖先链找到 owning 的 `claude` 进程——见
+[`event-schema.md`](event-schema.md)"pid"/"pid_start"),再由共享引擎的
+`write_sid()` 持久化。`hook.ps1`(原生 Windows)目前还没有实现这部分,所以
+Windows 产生的记录本来就没有 `pid`,永远不会被回收——安全,行为不变。
+
+**开关**:`$BEACON_SERVE_REAP`(默认开启;`0`/`false`/`off` 关闭回收器,原样
+提供磁盘上读到的每一条记录)或 `--no-reap` 命令行参数(等价于把这个环境变量
+设为 `off`,作用于整次运行)。实现在 `serve/beacon_serve.py` 的
+`_pid_alive`/`reap_dead_sessions`。
+
 ## 用法
 
 ```bash
@@ -109,6 +153,7 @@ systemd 服务(`systemctl --user enable --now beacon-serve`)是安装脚本之�
 | `--port` | `BEACON_SERVE_PORT` | `7691` | 绑定端口 |
 | `--token` | `BEACON_SERVE_TOKEN` | *(不设置)* | bearer token,优先级最高 |
 | `--token-file` | `BEACON_SERVE_TOKEN_FILE` | `~/.beacon/token` | 从文件读取 bearer token——**唯一权威来源**;`--token`/`$BEACON_SERVE_TOKEN` 若设置则覆盖它。都没有则生成一个随机临时 token 并在启动时打印一次 |
+| `--no-reap` | `BEACON_SERVE_REAP`(`0`/`false`/`off`) | 回收器默认开启 | 关闭本次运行的 pid 存活性回收器——原样提供磁盘上读到的每一条记录,包括 owning 进程已经死亡/被挂起的 `working` 记录。见上文"pid 存活性回收器" |
 
 命令行参数优先于环境变量;`--token`/`$BEACON_SERVE_TOKEN` 优先于 `--token-file`。
 
