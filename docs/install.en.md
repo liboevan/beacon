@@ -56,6 +56,38 @@ variants converge on the same directory shape.
   prerequisites above — `adapters/claude/hook.ps1` and
   `windows/install-hook.ps1` are pure PowerShell, no external interpreter.
 
+## Quick start (file mode — the default)
+
+The simplest deployment, and the one most people want: Claude Code and the
+widget on the SAME Windows box, no remote viewing, and **no `beacon-serve` at
+all**. Three steps:
+
+1. **Build the widget** (once, in Docker — no local .NET needed):
+   ```bash
+   cd /path/to/beacon && ./build-widget.sh
+   ```
+2. **Wire the hook into Claude Code's settings.json** — pick by where Claude
+   Code runs:
+   - **Native Windows**: bind `hook.ps1` (paste the block in "Path B" below,
+     or run `windows/install-hook.ps1`). Writes `%USERPROFILE%\.beacon\sessions`
+     directly.
+   - **WSL**: bind `hook.sh` with `BEACON_TRANSPORT=windows-mount` in front of
+     the command (see "Path A" below and
+     [`event-schema.en.md`](event-schema.en.md) "Where the sid file is
+     written") so it cross-writes the Windows sessions dir the widget reads.
+3. **Run the widget** with `sources` left at its default empty list in
+   `config.json`:
+   ```powershell
+   & "C:\path\to\beacon\windows\beacon-widget\publish\beacon-widget.exe"
+   ```
+   Leave `"sources": []` — that **is** file mode (the widget reads the local
+   sessions dir; see [`config.en.md`](config.en.md) "sources").
+
+That's the whole thing — no `beacon-serve`, no HTTP, no token. To view
+sessions from **another machine**, you want serve mode instead — see "Producer
+install — advanced: multi-host / remote viewing" below and
+[`deploy-runbook.en.md`](deploy-runbook.en.md).
+
 ## Install (manual — nothing here is run automatically)
 
 Pick the path that matches where Claude Code actually runs (see "Two host
@@ -156,7 +188,15 @@ fails the script if interop isn't reachable). Reversible: re-run
 
 **Widget side (Windows)** — same as Path B's widget step, below.
 
-### Producer install — stable install directory (recommended for anything long-running, instead of binding the repo path directly)
+### Producer install — advanced: multi-host / remote viewing (serve mode, stable install directory)
+
+> **This is the advanced serve-mode path; single-box users don't need it.**
+> You only want it when viewing sessions from **another machine** (the widget
+> on a different host than Claude Code) — it installs `beacon-serve` (exposing
+> this host's sessions directory over HTTP), and the widget's `sources` then
+> gets `{url, token}` entries. For single-box use, the "Quick start (file
+> mode)" above is all you need — skip this section. The full deploy order for
+> both modes is in [`deploy-runbook.en.md`](deploy-runbook.en.md).
 
 > **v2 Phase 1/Phase 2 both implemented (`v2-wrapup` branch, not yet
 > merged/shipped).** See step 3 below — `beacon-serve`'s systemd unit binds

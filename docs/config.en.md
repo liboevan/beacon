@@ -31,6 +31,26 @@ are preserved exactly; only the explanatory comments are lost at that point.
 Delete `config.json` and relaunch (or use "Open config…" after deleting it)
 to get the fully commented template back.
 
+## `sources` is the mode switch (file mode vs HTTP mode)
+
+`sources` is not just another field — it is the **explicit switch between the
+widget's two operating modes**, decided by whether the list is **empty**, and
+it is strictly one or the other:
+
+- **`sources: []` (empty, the default) → file mode.** The widget reads the
+  local sessions directory (`%USERPROFILE%\.beacon\sessions`) directly. No
+  HTTP, no token, no `beacon-serve`. This is the simplest single-box setup.
+- **`sources: [ {url, token, …}, … ]` (non-empty) → HTTP mode.** The widget
+  stops reading the local directory and instead polls each configured source
+  over HTTP (`GET {url}/sessions`, bearer token), for viewing one or more
+  hosts — including remote ones. Each source needs a `beacon-serve`.
+
+There is **no per-source "local vs http" type** — today it is whole-list
+either/or (see [`architecture-v2.en.md`](architecture-v2.en.md) "Future
+candidates"). The from-scratch deploy order for each mode is in
+[`deploy-runbook.en.md`](deploy-runbook.en.md). The `sources` row in the table
+below is that field's own per-entry semantics.
+
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `_options` | *(reference)* | Documentation-only field listing the allowed values for the string-enum keys (`mode`, `tray_style`, `off_style`, `working_effect`, `toast`). Ignored by the loader and **preserved across the widget's config rewrites**, so the choices stay visible in your `config.json` |

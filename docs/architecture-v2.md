@@ -213,6 +213,15 @@ adapters/
   本文范围——见上文"可达性",以及 `deploy-runbook.md`"可达性:提醒人类去
   做"一节里更具体的、按拓扑给出的提示。
 - **未来候选项**(没有排定顺序,谁先做取决于实际需要):
+  - **同一个挂件里混用本地 + HTTP source**(给每个 source 加一个
+    `type: file|http`,让一个挂件既能读本地 sessions 目录、又能同时轮询远程
+    的 `beacon-serve` source)。**目前不支持**——今天严格是二选一:
+    `sources: []` 是 file 模式(只读本地目录),非空 `sources` 是 HTTP 模式
+    (只轮询),由列表是否为空决定,`SourceConfig` 只有
+    `{Name, Url, Token, Enabled}`、没有 per-source 的类型字段(见
+    `windows/beacon-widget/MainWindow.cs` 的 `PollAsync` 和
+    [`config.md`](config.md)"`sources` 是模式开关")。**仅记录为未来候选项,
+    不是已排期的工作。**
   - **SSE 传输**替代轮询(见上文"beacon-serve"里的设计备注,协议本身不变)。
   - 更多 agent 工具的 adapter(`reasonix`、`mimo`、`opencode`……)——照着
     [`adapters/TEMPLATE.md`](../adapters/TEMPLATE.md)写。

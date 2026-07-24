@@ -17,7 +17,10 @@ Beacon 是 Claude Code 的环境状态挂件：在 Windows 上常驻置顶的 **
 
 完整状态机与渲染规则见 [`docs/lamp-semantics.md`](docs/lamp-semantics.md)。
 
-## 快速开始
+## 快速开始(file 模式——默认,单机)
+
+最简单、也是大多数人想要的方式:Claude Code 和挂件在**同一台 Windows 机器**
+上,不需要从另一台机器查看,**完全不跑 `beacon-serve`**。三步:
 
 ```bash
 # 1. 构建挂件(Windows exe,通过 Docker 构建——本机不需要装 .NET)
@@ -27,7 +30,8 @@ cd /path/to/beacon
 # 2. 把 hook 接入 Claude Code 的 settings.json(WSL 或 原生 Windows 均可——
 #    具体粘贴的代码块见 docs/install.md,也可以用可选的安装脚本)
 
-# 3. 运行挂件
+# 3. 运行挂件(config.json 里 sources 保持默认的 [] 空列表——这就是 file
+#    模式,挂件直接读本地的 sessions 目录,无需 HTTP / token / beacon-serve)
 & "C:\path\to\beacon\windows\beacon-widget\publish\beacon-widget.exe"
 
 # 3b.(可选)改为正式安装——把 exe 拷贝到稳定的每用户目录,创建开始菜单 +
@@ -38,6 +42,15 @@ cd /path/to/beacon
 不论 Claude Code 跑在 WSL 里还是原生 Windows 上,Beacon 都能用;挂件本身
 始终跑在 Windows 上。两种拓扑的完整安装步骤、前置条件、卸载方式和手动测试
 见 [`docs/install.md`](docs/install.md)。
+
+### 进阶:多主机 / 远程查看(serve 模式)
+
+如果你想从**另一台机器**查看会话(挂件跑在与 Claude Code 不同的主机上),
+那就是 **serve 模式**:每台生产者主机跑一个 `beacon-serve`,挂件的
+`sources` 里填 `{url, token}`。这是可选的进阶路径,单机用户用不到——见
+[`docs/install.md`](docs/install.md)"生产者安装"和
+[`docs/deploy-runbook.md`](docs/deploy-runbook.md)(两种模式的从零部署 +
+自检手册,从"模式决策树"开始)。
 
 ## 文档索引
 

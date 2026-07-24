@@ -25,6 +25,24 @@ Mode/Tray Style,都会把 `config.json` 重写成纯粹的、不带注释的 JSO
 会被精确保留;只有说明性注释会在那一刻丢失。删除 `config.json` 并重新
 启动(或者删除后使用"Open config…"),即可重新拿到带完整注释的模板。
 
+## `sources` 是模式开关(file 模式 vs HTTP 模式)
+
+`sources` 不只是又一个普通字段——它是挂件**两种工作模式之间的显式开关**,
+由这个列表**是否为空**决定,严格二选一:
+
+- **`sources: []`(空,默认)→ file 模式。** 挂件直接读本地的 sessions 目录
+  (`%USERPROFILE%\.beacon\sessions`),不走 HTTP、不用 token、不需要
+  `beacon-serve`。这是最简单的单机部署。
+- **`sources: [ {url, token, …}, … ]`(非空)→ HTTP 模式。** 挂件不再读本地
+  目录,改为通过 HTTP 轮询每一个配置好的 source(`GET {url}/sessions`,bearer
+  token),用于查看一台或多台主机(包括远程主机)。每个 source 需要对应一个
+  `beacon-serve`。
+
+**没有 per-source 的"本地 vs http"类型**——今天就是整体二选一(见
+[`architecture-v2.md`](architecture-v2.md)"未来候选项")。两种模式各自的从零
+部署顺序见 [`deploy-runbook.md`](deploy-runbook.md)。下面这行 `sources` 表格项
+是该字段本身的逐项语义。
+
 | 配置项 | 默认值 | 含义 |
 |-----|---------|---------|
 | `_options` | *(仅供参考)* | 一个仅用于文档说明的字段,列出字符串枚举类配置项(`mode`、`tray_style`、`off_style`、`working_effect`、`toast`)各自允许的取值。加载器会忽略它,并且**在挂件重写配置文件时予以保留**,所以这些可选值会一直显示在你的 `config.json` 里 |

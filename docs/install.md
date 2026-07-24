@@ -51,6 +51,32 @@ v2 收尾 Pass B 新增的保活 keep-alive 事件,`SessionEnd` 是已关闭会�
   `adapters/claude/hook.ps1` 和 `windows/install-hook.ps1` 都是纯 PowerShell,
   不需要额外的解释器。
 
+## 快速开始(file 模式——默认)
+
+最简单、也是大多数人想要的部署:Claude Code 和挂件在**同一台 Windows 机器**
+上,不需要从另一台机器查看,**完全不跑 `beacon-serve`**。三步:
+
+1. **构建挂件**(一次,在 Docker 里——本机不需要装 .NET):
+   ```bash
+   cd /path/to/beacon && ./build-widget.sh
+   ```
+2. **把 hook 接入 Claude Code 的 settings.json**——按 Claude Code 跑在哪里选:
+   - **原生 Windows**:绑定 `hook.ps1`(粘贴下文"路径 B"的代码块,或跑
+     `windows/install-hook.ps1`)。直接写 `%USERPROFILE%\.beacon\sessions`。
+   - **WSL**:绑定 `hook.sh`,并在命令前加上 `BEACON_TRANSPORT=windows-mount`
+     (见下文"路径 A"和 [`event-schema.md`](event-schema.md)"sid 文件写入
+     位置"),让它跨文件系统写到挂件读取的那个 Windows sessions 目录。
+3. **运行挂件**,`config.json` 里 `sources` 保持默认的空列表:
+   ```powershell
+   & "C:\path\to\beacon\windows\beacon-widget\publish\beacon-widget.exe"
+   ```
+   保持 `"sources": []`——这**就是** file 模式(挂件直接读本地 sessions 目录,
+   见下文 [`config.md`](config.md)"`sources`")。
+
+就这些——没有 `beacon-serve`、没有 HTTP、没有 token。如果你想从**另一台
+机器**查看会话,那需要的是 serve 模式——见下文"生产者安装——进阶:多主机 /
+远程查看"和 [`deploy-runbook.md`](deploy-runbook.md)。
+
 ## 安装(手动——这里的一切都不会自动运行)
 
 选择与 Claude Code 实际运行位置匹配的路径(见上文"两种主机拓扑")。对每
@@ -142,7 +168,14 @@ bash /path/to/beacon/adapters/claude/uninstall.sh --dev
 
 **挂件端(Windows)**——与路径 B 的挂件步骤相同,见下文。
 
-### 生产者安装——稳定安装目录(推荐用于长期运行,取代直接绑定仓库路径)
+### 生产者安装——进阶:多主机 / 远程查看(serve 模式,稳定安装目录)
+
+> **这是进阶的 serve 模式路径,单机用户用不到。** 只有当你想从**另一台
+> 机器**查看会话(挂件跑在与 Claude Code 不同的主机上)时才需要它——它会
+> 装上 `beacon-serve`(把本机 sessions 目录通过 HTTP 暴露出去),挂件那边的
+> `sources` 再填 `{url, token}`。如果你只是单机使用,用上面的"快速开始
+> (file 模式)"即可,跳过本节。完整的两种模式部署顺序见
+> [`deploy-runbook.md`](deploy-runbook.md)。
 
 > **v2 Phase 1/Phase 2 均已实现(`v2-wrapup` 分支,尚未合并/上线)。** 见下文
 > 第 3 步——`beacon-serve` 的 systemd 单元默认绑定 `0.0.0.0`(而非仅回环),

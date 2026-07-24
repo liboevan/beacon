@@ -248,6 +248,15 @@ phases.
   prompt the human" section for more concrete, per-topology guidance.
 - **Future candidates** (no particular order — whichever is actually
   needed first):
+  - **Mixed local + HTTP sources in one widget** (a per-source `type:
+    file|http`, so one widget could read a local sessions directory AND poll
+    remote `beacon-serve` sources at the same time). **Not supported today** —
+    it is strictly either/or: `sources: []` is file mode (local dir only) and
+    a non-empty `sources` is HTTP mode (poll only), decided by whether the
+    list is empty, and `SourceConfig` is only `{Name, Url, Token, Enabled}`
+    with no per-source type field (see `windows/beacon-widget/MainWindow.cs`'s
+    `PollAsync` and [`config.en.md`](config.en.md) "`sources` is the mode
+    switch"). **Recorded as a future candidate only, not planned work.**
   - **SSE transport** instead of polling (see the design note under
     "beacon-serve" above — the protocol itself doesn't change).
   - Adapters for more agent tools (`reasonix`, `mimo`, `opencode`, ...) —

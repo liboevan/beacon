@@ -18,7 +18,11 @@ no per-session list to scan.
 
 Full state machine and rendering rules: [`docs/lamp-semantics.en.md`](docs/lamp-semantics.en.md).
 
-## Quick start
+## Quick start (file mode — the default, single box)
+
+The simplest setup, and the one most people want: Claude Code and the widget
+on the SAME Windows box, no remote viewing, and **no `beacon-serve` at all**.
+Three steps:
 
 ```bash
 # 1. Build the widget (Windows exe, via Docker -- no local .NET needed)
@@ -28,7 +32,8 @@ cd /path/to/beacon
 # 2. Wire the hook into Claude Code's settings.json (WSL or native-Windows --
 #    see docs/install.en.md for the exact block to paste in, or an optional installer)
 
-# 3. Run the widget
+# 3. Run the widget (leave sources at its default [] in config.json -- that IS
+#    file mode: the widget reads the local sessions dir, no HTTP / token / beacon-serve)
 & "C:\path\to\beacon\windows\beacon-widget\publish\beacon-widget.exe"
 
 # 3b. (optional) install it properly instead -- copies the exe to a stable
@@ -40,6 +45,17 @@ Beacon works whether Claude Code runs in WSL or natively on Windows; the
 widget always runs on Windows either way. Full install steps for both
 topologies, prerequisites, uninstall, and manual testing:
 [`docs/install.en.md`](docs/install.en.md).
+
+### Advanced: multi-host / remote viewing (serve mode)
+
+If you want to view sessions from **another machine** (the widget on a
+different host than Claude Code), that's **serve mode**: run a `beacon-serve`
+on each producer host and put `{url, token}` entries in the widget's
+`sources`. This is an optional advanced path most single-box users don't need
+— see [`docs/install.en.md`](docs/install.en.md) "Producer install" and
+[`docs/deploy-runbook.en.md`](docs/deploy-runbook.en.md) (the from-scratch
+deploy + self-verify runbook for both modes, starting at its "Mode decision
+tree").
 
 ## Doc index
 
