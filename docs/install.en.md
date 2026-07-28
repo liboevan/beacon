@@ -727,6 +727,25 @@ still never dropped. Prints each scenario's result JSON plus an overall
 `pass`. Verifies [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware
 staleness".
 
+**Widget, headless, widget-size (`scale`) self-test:**
+
+```powershell
+& ".\windows\beacon-widget\publish\beacon-widget.exe" --selftest-scale
+```
+
+Verifies the floating widget's size-multiplier logic without a
+window/Dispatcher: `BeaconConfig.NormalizeScale` clamping (0 and 0.5 → 1.0,
+11 → 10.0, NaN/±Infinity → 1.0, the in-range 1/2/5/10 passed through), that
+the Size submenu's preset list is exactly `{1, 2, 5, 10}`
+(`MainWindow.ScalePresets`), and the scaled-window math
+(`MainWindow.ScaledWindowSize`: the 82x30 DIP base housing → 164x60 at 2x,
+820x300 at 10x, and bounded 82x30 / 820x300 for out-of-range input). Prints
+each case's result JSON plus an overall `allPass`; failures print
+`FAIL <label>` to stderr and exit non-zero. Pure math on finite doubles, so
+— like `--selftest-install` below — it's meaningful on a non-Windows
+build/dev machine too. Verifies
+[`lamp-semantics.en.md`](lamp-semantics.en.md) "Widget size (scale)".
+
 **Widget, headless, `--install`/`--uninstall` path-logic self-test:**
 
 ```powershell
@@ -874,7 +893,7 @@ beacon/
     │   ├── beacon.ico             app icon -- exe/taskbar/Alt-Tab/title bar (see "Widget side" above)
     │   ├── Dockerfile              containerized self-contained single-file win-x64 publish (see "Widget side" above)
     │   ├── .dockerignore
-    │   ├── Program.cs             entry point, single-instance mutex, --selftest* headless modes (incl. the v2-polish --selftest-effects/--selftest-install, the v2 wrap-up Pass B --selftest-staleness, and the v2 wrap-up Pass C --selftest-border-health), --install/--uninstall widget self-install incl. the Pass C stop-running-instance retry (see "Widget self-install" above)
+    │   ├── Program.cs             entry point, single-instance mutex, --selftest* headless modes (incl. the v2-polish --selftest-effects/--selftest-install, the v2 wrap-up Pass B --selftest-staleness, the v2 wrap-up Pass C --selftest-border-health, and --selftest-scale for the widget-size multiplier), --install/--uninstall widget self-install incl. the Pass C stop-running-instance retry (see "Widget self-install" above)
     │   ├── MainWindow.cs          the 3-lamp WPF window, polling/blink timers, debounce wiring, settings menu, mode/working-effect/background-opacity/border/off-style application, window-position persistence, the actual rendering of the v2-polish lamp effects (green-pulse/entry-pulse/red-escalation/idle-heartbeat), and (v2 wrap-up Pass C) the border-health treatment pulse + Sources submenu health glyphs
     │   ├── TrayIcon.cs             system-tray surface: combined (one mini 3-lamp icon) or separate (3 independent full-size single-lamp icons) per tray_style -- raw Shell_NotifyIcon P/Invoke, not System.Windows.Forms; shares the settings menu, opens it at the DPI-corrected cursor position on any of its icon(s); dark housing backing + bezel ring behind the lamp(s) so an off lamp reads against any taskbar color; v2 polish adds a redEscalated parameter (red-escalation's brighter "lit" color)
     │   ├── LampReducer.cs         pure reduce: sessions + now + config -> 3 lamp states + label (keys on working/waiting/bg_done; v2 Phase 1 adds tagHostSource, prefixing the label with [host/source] for the multi-source case; v2 wrap-up Pass B's "active" decision is now state-aware -- a working session no longer uses stale_minutes, see Staleness.cs)

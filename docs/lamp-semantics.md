@@ -535,6 +535,48 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 两种样式的镶边描边本身是一样的,都发生在 Windows 把图标合成到任务栏之前。
 详见 `TrayIcon.cs` 的 `HousingBrush`/`LampRingPen`/`LampRingBrush`。
 
+## 挂件尺寸(scale)
+
+`"scale"`(默认 `1.0`,限制在 `1.0`–`10.0`——见 [`config.md`](config.md))
+是一个**仅作用于浮窗挂件**的渲染配置项:对整条灯带施加统一的尺寸倍数。
+
+| `scale` | 浮窗挂件 | 托盘图标 |
+|---------|-----------------|--------------|
+| `1.0`(默认) | 测量得到的 82×30 DIP 灯带——与这个配置项出现之前的渲染结果逐字节一致 | 不受影响 |
+| `2.0` | 164×60 DIP | 不受影响 |
+| `10.0` | 820×300 DIP | 不受影响 |
+
+机制上就是给外壳设置一个 `ScaleTransform` 作为 `LayoutTransform`,再配上
+显式设置的窗口 `Width`/`Height`——因此每盏灯的直径、灯间距、外壳内边距、
+圆角半径和边框描边都会一起等比缩放,不需要为每个尺寸单独调参。挂件的其余
+一切在任何倍数下都不变:拖动、右键菜单、悬停提示、所有灯效以及边框健康度
+通道的行为完全一致(它们都不依赖挂件的像素尺寸)。
+
+**托盘图标刻意不在此列。** 通知区域图标的尺寸由 Windows 决定,而不是应用
+决定,所以 `scale` 在那里没有意义——与 `working_effect`、
+`green_pulse_on_update`、`entry_pulse`、`idle_heartbeat` 一样,都是"仅浮窗"
+的先例。想要更大的托盘信号?那是 `tray_style: "separate"` 的事(见上文
+"托盘样式:combined / separate")。
+
+可以从设置菜单的 **Size** 子菜单实时切换(`1x` / `2x` / `5x` / `10x`)——
+无需重启,选择会持久化写回 `config.json`。手动编辑出来的中间值(例如
+`3.5`)同样有效,并且会在预设下面**多显示一项** `3.5x (custom)`,勾选它
+而不勾选任何预设——因此子菜单永远恰好有一个勾、且落在真正生效的倍数上,
+自定义值读起来是一个真实的选项,而不是"什么都没选"。这一项和预设一样可
+勾选,但点它除了把自己的勾恢复回去之外不做任何事(它本就是当前生效的值,
+没有什么要应用的,也不会重写 `config.json`)。"Reload config" 也会重新应
+用这个配置项,并把勾在预设与自定义项之间来回移动。
+
+任何一次尺寸变化之后,挂件都会被**重新限制回当前工作区**,复用的正是那套
+在显示器配置变化后保护已保存拖动位置的钳制逻辑(见 [`config.md`](config.md)
+"窗口位置")——所以放大一个贴着屏幕边缘的挂件时,它会被滑回完全可见的
+位置,而不是挂在屏幕外面。
+
+无头方式验证归一化(钳制 + NaN/Infinity 回退)、预设列表以及尺寸算术
+(2x 时 82×30 → 164×60,10x 时 → 820×300)——运行
+`beacon-widget.exe --selftest-scale`,它不需要显示器,任何不匹配都会以
+非零退出码 + 一行差异说明结束。
+
 ## 固定到所有虚拟桌面
 
 一个普通的 WPF 窗口(浮窗灯条正是如此)只会显示在它被创建时所在的那个虚拟
@@ -573,6 +615,11 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 - **Tray Style**——Combined / Separate(单选形式;只有在 Mode 为 Tray 或
   Both 时才有可见效果,但在切换到那两种模式之前也始终可以先设置好——实时
   切换,持久化写回 `config.json`;详见上文"托盘样式:combined / separate"）
+- **Size**——`1x (default)` / `2x` / `5x` / `10x`(单选形式;浮窗挂件的尺寸
+  倍数,立即生效并以 `scale` 持久化写回 `config.json`)。仅作用于浮窗挂件
+  ——托盘图标由操作系统决定尺寸,不受影响。手动编辑出的非预设 `scale` 不会
+  勾选任何预设,而是在预设下面多显示一项 `3.5x (custom)` 并勾选它;详见上文
+  "挂件尺寸(scale)"
 - **Sources**(v2 Phase 2——见 [`architecture-v2.md`](architecture-v2.md)
   "挂件:多源消费者")——为每一个配置好的 `sources` 条目提供一个可勾选的
   菜单项,标签取自其 `name`(未命名时回退为 `url`);取消勾选即可暂停轮询
@@ -585,7 +632,7 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 - **Open config…**——用操作系统默认编辑器打开 `config.json`(如果文件还
   不存在,会先写入完整的带注释模板——见 [`config.md`](config.md)）
 - **Reload config**——重新读取 `config.json` 并立即应用(轮询/闪烁间隔、
-  防抖、颜色、停靠角落、过期/丢弃分钟数、模式、托盘样式、working 效果、
+  防抖、颜色、停靠角落、过期/丢弃分钟数、模式、托盘样式、尺寸倍数、working 效果、
   背景透明度、边框粗细/颜色、灭灯样式、上文"灯效增强"里的 4 个开关:
   `green_pulse_on_update`、`entry_pulse`、`red_escalate_minutes`、
   `idle_heartbeat`,以及上文"挂件边框健康度"里的配置项:
@@ -617,6 +664,20 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
   `MainWindow` 改为自己测量外壳、并根据测得的 `DesiredSize` 设置
   `Width`/`Height`(`SizeWindowToHousing()`)——WPF 的布局始终基于 DIP,所以
   这个做法在任何 DPI 缩放比例下都是正确的,不需要额外的按 DPI 特判逻辑。
+- **`scale` 是在这个测量出来的基准尺寸上做乘法,绝不引入第二套尺寸模型。**
+  尺寸倍数(见上文"挂件尺寸(scale)")的实现是:给外壳设置一个
+  `ScaleTransform` 作为 `LayoutTransform`,再把 `Width`/`Height` 设为
+  基准尺寸 × 倍数——并且基准尺寸是刻意先把该 transform 临时置为
+  `Transform.Identity` 测量出来的,之后再恢复真实 transform 重新测量一次
+  (`SizeWindowToHousing()`)。理由:一个 `FrameworkElement` 的 `DesiredSize`
+  是否已经计入了它自身的 `LayoutTransform`,恰恰属于"这种窗口形态已经让我们
+  吃过一次亏"的那类布局假设(就是紧邻上面那条 `SizeToContent` 的偏差),
+  所以缩放后的尺寸来自对一个已知基准的显式算术(82×30 × 倍数),而不是去
+  依赖那个细节。这同时保证了 `scale: 1.0` 与引入该功能之前的行为逐字节一致
+  ——两次测量都是 Identity,因此 `Width`/`Height` 和以前一样直接取自
+  `DesiredSize`。预设刻意是一个粗粒度的梯度(1/2/5/10)而不是滑杆:一个环境
+  指示器只需要少数几个有用的尺寸,而不是一段连续区间——范围内的任意值仍然
+  可以通过手动编辑 `config.json` 获得。
 - **托盘图标使用原始的 `Shell_NotifyIcon` P/Invoke,而不是
   `System.Windows.Forms.NotifyIcon`。** 为了拿到 `NotifyIcon` 而加上
   `<UseWindowsForms>true</UseWindowsForms>`,会自动生成一条 `global using

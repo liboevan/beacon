@@ -650,6 +650,23 @@ source 即便"失败"也永远不算宕机;以及 `border_health_enabled: false`
 外加一个整体 `pass`。验证的是
 [`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期"一节。
 
+**挂件,无头模式,挂件尺寸(`scale`)自测:**
+
+```powershell
+& ".\windows\beacon-widget\publish\beacon-widget.exe" --selftest-scale
+```
+
+不依赖窗口/Dispatcher,验证浮动挂件的尺寸倍数逻辑:
+`BeaconConfig.NormalizeScale` 的钳制(0 与 0.5 → 1.0、11 → 10.0、
+NaN/±Infinity → 1.0,区间内的 1/2/5/10 原样透传)、Size 子菜单的预设集合
+恰好是 `{1, 2, 5, 10}`(`MainWindow.ScalePresets`),以及缩放后的窗口尺寸
+计算(`MainWindow.ScaledWindowSize`:82x30 DIP 的基准外壳 → 2x 时 164x60、
+10x 时 820x300,越界输入被收敛为 82x30 / 820x300)。打印每个用例的结果
+JSON 外加一个整体 `allPass`;失败时向 stderr 打印 `FAIL <label>` 并以非 0
+退出。全是有限 double 上的纯数学,所以——和下面的 `--selftest-install`
+一样——在非 Windows 的构建/开发机上跑也有意义。验证的是
+[`lamp-semantics.md`](lamp-semantics.md)"挂件尺寸(scale)"一节。
+
 **挂件,无头模式,`--install`/`--uninstall` 路径逻辑自测:**
 
 ```powershell
@@ -791,7 +808,7 @@ beacon/
     │   ├── beacon.ico             应用图标 -- exe/任务栏/Alt-Tab/标题栏(见上文"挂件端")
     │   ├── Dockerfile              容器化的自包含单文件 win-x64 发布构建(见上文"挂件端")
     │   ├── .dockerignore
-    │   ├── Program.cs             入口点、单实例互斥锁、--selftest* 无头模式(含 v2 polish 新增的 --selftest-effects/--selftest-install、v2 收尾 Pass B 新增的 --selftest-staleness,以及 v2 收尾 Pass C 新增的 --selftest-border-health)、--install/--uninstall 挂件自装(含 Pass C 的"停掉正在运行的实例后重试"逻辑,见上文"挂件自装")
+    │   ├── Program.cs             入口点、单实例互斥锁、--selftest* 无头模式(含 v2 polish 新增的 --selftest-effects/--selftest-install、v2 收尾 Pass B 新增的 --selftest-staleness,v2 收尾 Pass C 新增的 --selftest-border-health,以及挂件尺寸倍数的 --selftest-scale)、--install/--uninstall 挂件自装(含 Pass C 的"停掉正在运行的实例后重试"逻辑,见上文"挂件自装")
     │   ├── MainWindow.cs          三色灯 WPF 窗口、轮询/闪烁计时器、防抖接线、设置菜单、mode/working-effect/background-opacity/border/off-style 的应用、窗口位置持久化、v2 polish 灯效(绿灯确认脉冲/入场脉冲/红灯升级/空闲心跳)的实际渲染,以及(v2 收尾 Pass C)边框健康度状态的脉动渲染 + Sources 子菜单的健康度小图标
     │   ├── TrayIcon.cs             系统托盘呈现:按 tray_style 分为 combined(一个迷你三色灯图标)或 separate(3 个独立的全尺寸单灯图标)-- 使用原始 Shell_NotifyIcon P/Invoke,而非 System.Windows.Forms;共享设置菜单,在任意图标上都会在经过 DPI 校正的光标位置打开;灯背后有深色外壳衬底 + 镶边,让灭灯在任何任务栏颜色下都清晰可辨;v2 polish 新增 redEscalated 参数(红灯升级的更亮"点亮"色)
     │   ├── LampReducer.cs         纯归纳函数:会话 + 当前时间 + 配置 -> 三盏灯的状态 + 标签(依据 working/waiting/bg_done 判断;v2 Phase 1 新增 tagHostSource,给多 source 场景的标签加 [host/source] 前缀;v2 收尾 Pass B 起"活跃"判定改为状态感知,working 会话不再用 stale_minutes,见 Staleness.cs)

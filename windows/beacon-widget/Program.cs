@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -46,6 +47,11 @@ public static class Program
         if (args.Length > 0 && string.Equals(args[0], "--selftest-menu-placement", StringComparison.OrdinalIgnoreCase))
         {
             return RunMenuPlacementSelfTest();
+        }
+
+        if (args.Length > 0 && string.Equals(args[0], "--selftest-scale", StringComparison.OrdinalIgnoreCase))
+        {
+            return RunScaleSelfTest();
         }
 
         if (args.Length > 0 && string.Equals(args[0], "--selftest-pin", StringComparison.OrdinalIgnoreCase))
@@ -305,6 +311,99 @@ public static class Program
 
         Console.WriteLine(JsonSerializer.Serialize(new { beforeReset, afterReset, pass }));
         return pass ? 0 : 1;
+    }
+
+    // Headless verification of the floating-widget size multiplier (config
+    // "scale" -- see docs/config.md and docs/lamp-semantics.md "Widget size
+    // (scale)"): exercises the three pure pieces of that feature with no
+    // window/Dispatcher involved, same contract as
+    // --selftest-menu-placement:
+    //   1. BeaconConfig.NormalizeScale -- NaN/Infinity fall back to 1.0, then
+    //      clamp to MinScale..MaxScale (so a typo'd 0 or 11 can never produce
+    //      an unreadable or absurd window).
+    //   2. MainWindow.ScalePresets -- the Size submenu offers exactly
+    //      {1, 2, 5, 10}, in that order.
+    //   3. MainWindow.ScaledWindowSize -- the window-size arithmetic on the
+    //      housing's documented 82x30 DIP base (2x -> 164x60, 10x -> 820x300,
+    //      and 1x left exactly at 82x30, i.e. the pre-scale behavior).
+    private static int RunScaleSelfTest()
+    {
+        var results = new List<object>();
+        var allPass = true;
+
+        void NormalizeCase(string label, double input, double expected)
+        {
+            var actual = BeaconConfig.NormalizeScale(input);
+            var pass = actual.Equals(expected);
+            allPass &= pass;
+            // `input` is reported as a STRING, not a number: NaN/Infinity are
+            // legitimate inputs here (that's half of what this asserts) and
+            // System.Text.Json refuses to write them as JSON numbers. The
+            // normalized `expected`/`actual` are always finite, so they stay
+            // numbers.
+            results.Add(new { label, input = input.ToString("R", CultureInfo.InvariantCulture), expected, actual, pass });
+            if (!pass) Console.Error.WriteLine($"FAIL {label}: NormalizeScale({input}) expected {expected}, got {actual}");
+        }
+
+        NormalizeCase("normalize: 0 -> 1 (below floor)", 0.0, 1.0);
+        NormalizeCase("normalize: 0.5 -> 1 (below floor)", 0.5, 1.0);
+        NormalizeCase("normalize: 1 -> 1 (unchanged)", 1.0, 1.0);
+        NormalizeCase("normalize: 2 -> 2 (unchanged)", 2.0, 2.0);
+        NormalizeCase("normalize: 5 -> 5 (unchanged)", 5.0, 5.0);
+        NormalizeCase("normalize: 10 -> 10 (at ceiling, unchanged)", 10.0, 10.0);
+        NormalizeCase("normalize: 11 -> 10 (above ceiling)", 11.0, 10.0);
+        NormalizeCase("normalize: NaN -> 1", double.NaN, 1.0);
+        NormalizeCase("normalize: +Infinity -> 1", double.PositiveInfinity, 1.0);
+        NormalizeCase("normalize: -Infinity -> 1", double.NegativeInfinity, 1.0);
+
+        var expectedPresets = new[] { 1.0, 2.0, 5.0, 10.0 };
+        var actualPresets = MainWindow.ScalePresets;
+        var presetsPass = actualPresets.SequenceEqual(expectedPresets);
+        allPass &= presetsPass;
+        results.Add(new
+        {
+            label = "presets: Size submenu offers exactly {1, 2, 5, 10}",
+            expected = expectedPresets,
+            actual = actualPresets,
+            pass = presetsPass,
+        });
+        if (!presetsPass)
+        {
+            Console.Error.WriteLine($"FAIL presets: expected [{string.Join(", ", expectedPresets)}], got [{string.Join(", ", actualPresets)}]");
+        }
+
+        // The housing's own measured base size -- see
+        // MainWindow.SizeWindowToHousing/MakeDot for why it is exactly this
+        // at any DPI scale.
+        var baseSize = new Size(82, 30);
+
+        void SizeCase(string label, double scale, double expectedWidth, double expectedHeight)
+        {
+            var actual = MainWindow.ScaledWindowSize(baseSize, scale);
+            var pass = actual.Width.Equals(expectedWidth) && actual.Height.Equals(expectedHeight);
+            allPass &= pass;
+            results.Add(new
+            {
+                label,
+                scale,
+                expected = $"{expectedWidth}x{expectedHeight}",
+                actual = $"{actual.Width}x{actual.Height}",
+                pass,
+            });
+            if (!pass) Console.Error.WriteLine($"FAIL {label}: 82x30 @ {scale}x expected {expectedWidth}x{expectedHeight}, got {actual.Width}x{actual.Height}");
+        }
+
+        SizeCase("size: 82x30 @ 1x -> 82x30 (pre-scale behavior)", 1.0, 82, 30);
+        SizeCase("size: 82x30 @ 2x -> 164x60", 2.0, 164, 60);
+        SizeCase("size: 82x30 @ 5x -> 410x150", 5.0, 410, 150);
+        SizeCase("size: 82x30 @ 10x -> 820x300", 10.0, 820, 300);
+        // An out-of-range scale is normalized first, so the window size it
+        // produces is bounded too -- never a 0x0 or a 900x330 window.
+        SizeCase("size: 82x30 @ 0x -> 82x30 (normalized to 1x first)", 0.0, 82, 30);
+        SizeCase("size: 82x30 @ 11x -> 820x300 (normalized to 10x first)", 11.0, 820, 300);
+
+        Console.WriteLine(JsonSerializer.Serialize(new { results, allPass }));
+        return allPass ? 0 : 1;
     }
 
     // Headless verification of VirtualDesktopPin's isolation contract (see

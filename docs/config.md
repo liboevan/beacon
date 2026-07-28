@@ -18,10 +18,10 @@
 编辑),或者使用设置菜单里的"Open config…"(效果与首次运行时的写入相同)。
 
 注意:这份 JSONC 格式化只能保持到挂件自身的读-改-写流程
-(`BeaconConfig.MutateConfigFile`,被 Mode / Tray Style 设置菜单项以及
+(`BeaconConfig.MutateConfigFile`,被 Mode / Tray Style / Size 设置菜单项以及
 "记住浮窗挂件拖动位置"这个功能使用)下一次改动该文件为止——`JsonObject`
 的重新序列化不会保留注释,所以全新安装之后第一次拖动窗口或切换
-Mode/Tray Style,都会把 `config.json` 重写成纯粹的、不带注释的 JSON。数值
+Mode/Tray Style/Size,都会把 `config.json` 重写成纯粹的、不带注释的 JSON。数值
 会被精确保留;只有说明性注释会在那一刻丢失。删除 `config.json` 并重新
 启动(或者删除后使用"Open config…"),即可重新拿到带完整注释的模板。
 
@@ -61,6 +61,7 @@ Mode/Tray Style,都会把 `config.json` 重写成纯粹的、不带注释的 JSO
 | `border_thickness` | `2.0` | 外壳 `Border` 的边框粗细,单位 DIP;`0` = 无边框。即便在 `background_opacity: 0` 时也会渲染(见 [`lamp-semantics.md`](lamp-semantics.md)"外壳边框")。可通过"Reload config"实时切换 |
 | `border_color` | `"#33383F"` | 外壳 `Border` 的边框颜色(十六进制)。可通过"Reload config"实时切换 |
 | `off_style` | `"tinted"` | `neutral` \| `tinted`——灭灯要么显示为纯色的 `colors.off`,要么显示为该灯自身点亮色的加深版本(见 [`lamp-semantics.md`](lamp-semantics.md)"灭灯样式")。可通过"Reload config"实时切换 |
+| `scale` | `1.0` | 浮窗挂件的尺寸倍数,限制在 `1.0`–`10.0`(NaN/Infinity 之类的值回退为 `1.0`)。**只作用于浮窗挂件**——每盏灯、灯间距、内边距和边框的 DIP 会一起等比放大;托盘图标的尺寸由 Windows 决定,完全不受影响(见 [`lamp-semantics.md`](lamp-semantics.md)"挂件尺寸(scale)")。可从设置菜单的 **Size** 子菜单实时切换,该子菜单提供 `1x` / `2x` / `5x` / `10x` 四个预设,并把你的选择持久化写回这里。手动编辑时,范围内的任意其他值(例如 `3.5`)同样有效——此时 Size 子菜单会在预设下面多显示一项 `3.5x (custom)` 并勾选它,因此子菜单永远恰好有一个勾、且落在真正生效的值上(点这一项是空操作——它本就是当前值)。"Reload config"也会重新应用它 |
 | `pin_all_desktops` | `true` | 为 `true` 时,浮窗挂件会被固定,跟随你切换到 Windows 的每一个虚拟桌面,而不是只显示在它被创建时所在的那一个(见 [`lamp-semantics.md`](lamp-semantics.md)"固定到所有虚拟桌面")。尽力而为——即便失败也绝不会阻塞启动或让挂件崩溃。只在启动时应用一次,无法通过"Reload config"实时切换(需要修改后重新启动) |
 | `toast` | `"red"` | `red` \| `all` \| `off`——由**hook**读取,而非挂件(见 [`event-schema.md`](event-schema.md)"Toast 通知(hook 的副作用)") |
 | `sources` | `[]` | 一个 `{ "name", "url", "token", "enabled" }` 列表,轮询 `GET {url}/sessions`(带 `Authorization: Bearer <token>`),取代直接读取本地 sessions 目录。空数组(默认)= 本地目录模式,与 v1 完全一致——仍然被支持的兜底路径。非空 = **并发**轮询每一个**已启用**的 source(各自带独立的短超时,v2 Phase 2),按 `host`+`sid` 合并全部会话,并按 host/source 给上下文标签打标签。`name` 是设置菜单 Sources 子菜单里的显示标签(省略时回退为 `url`)。`enabled`(默认 `true`,v2 Phase 2)可以从该子菜单暂停某个 source(例如离开办公室时的那台 PC)而不必删掉它的配置——被禁用的 source 完全不会被轮询(零请求),实时切换,持久化写回 `config.json`。某个 source 这一轮失败/超时,只贡献 0 个会话,不影响其他 source(绝不会把过期数据当成活的显示)。见 [`serve.md`](serve.md)(如何跑 `beacon-serve`)、[`architecture-v2.md`](architecture-v2.md)"挂件:多源消费者" |
@@ -83,10 +84,11 @@ Mode/Tray Style,都会把 `config.json` 重写成纯粹的、不带注释的 JSO
 "三盏灯"一节。
 
 颜色/计时相关的配置项没有设置界面,这是有意为之——直接编辑 JSON 文件
-(或者使用设置菜单的"Open config…"快捷方式)。`mode` 有专门的实时 UI 控件
-(设置菜单的 Mode 子菜单);这里其余的渲染相关配置项(`background_opacity`、
+(或者使用设置菜单的"Open config…"快捷方式)。`mode`、`tray_style` 和
+`scale` 有专门的实时 UI 控件(设置菜单的 Mode / Tray Style / Size 子菜单);
+这里其余的渲染相关配置项(`background_opacity`、
 `border_thickness`/`border_color`、`off_style`、……)则通过设置菜单的
-"Reload config"实时生效,因为单独切换 `mode` 这件事足够常见,值得为它单开
+"Reload config"实时生效,因为切换这三项足够常见,值得各自单开
 一个子菜单。`window_x`/`window_y` 是唯二两个例外——挂件完全通过拖动来自行
 管理它们(见下文"窗口位置")。
 

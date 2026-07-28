@@ -628,6 +628,55 @@ off-tint factor instead (see above). Both styles' bezel ring is the same
 stroke either way, before Windows composites the icon onto the taskbar. See
 `TrayIcon.cs`'s `HousingBrush`/`LampRingPen`/`LampRingBrush`.
 
+## Widget size (scale)
+
+`"scale"` (default `1.0`, clamped `1.0`–`10.0` — see
+[`config.en.md`](config.en.md)) is a **rendering knob for the floating widget
+only**: a uniform size multiplier applied to the whole lamp strip.
+
+| `scale` | Floating widget | Tray icon(s) |
+|---------|-----------------|--------------|
+| `1.0` (default) | The measured 82×30 DIP strip — byte-identical to how it rendered before this key existed | Unaffected |
+| `2.0` | 164×60 DIP | Unaffected |
+| `10.0` | 820×300 DIP | Unaffected |
+
+Mechanically it's one `ScaleTransform` set as the housing's
+`LayoutTransform`, plus a matching explicit window `Width`/`Height` — so every
+lamp diameter, inter-lamp gap, housing padding, corner radius and border
+stroke scales together, with nothing to re-tune per size. Everything else
+about the widget is unchanged at any scale: drag, right-click, the hover
+tooltip, all lamp effects, and the border-health channel all behave
+identically (none of them are tied to the widget's pixel size).
+
+**Tray icons are deliberately out of scope.** Notification-area icon
+dimensions are chosen by Windows, not by the app, so `scale` has no meaning
+there — same floating-only precedent as `working_effect`, `green_pulse_on_update`,
+`entry_pulse` and `idle_heartbeat`. Want a bigger tray signal instead? That's
+`tray_style: "separate"` (see "Tray style: combined / separate" above).
+
+Switch it live from the settings menu's **Size** submenu (`1x` / `2x` / `5x` /
+`10x`) — no restart, and the choice persists back to `config.json`. A
+hand-edited in-between value (e.g. `3.5`) is honored too and shows up in that
+submenu as **one extra entry below the presets**, `3.5x (custom)`, checked in
+place of any preset — so the submenu always carries exactly one checkmark, on
+the scale actually in effect, and a custom value reads as a real choice rather
+than as "nothing is selected". That entry is checkable like the presets but
+clicking it does nothing beyond restoring its own checkmark (it is already the
+active value, so there is nothing to apply and `config.json` is not rewritten).
+"Reload config" re-applies the key as well, moving the checkmark between a
+preset and the custom entry in either direction.
+
+After any scale change the widget is **re-clamped onto the current work
+area**, reusing the same clamp that protects a saved drag position across a
+display-configuration change (see "Window position" in
+[`config.en.md`](config.en.md)) — so growing a widget that sits near a screen
+edge slides it back fully on-screen instead of letting it hang off.
+
+Headless proof of the normalization (clamp + NaN/Infinity fallback), the
+preset list, and the size arithmetic (82×30 → 164×60 at 2x, 820×300 at 10x) —
+run `beacon-widget.exe --selftest-scale`, which needs no display and exits
+non-zero with a diff line on any mismatch.
+
 ## Pin to all virtual desktops
 
 A normal WPF window (which is what the floating lamp strip is) only shows
@@ -670,9 +719,10 @@ tray/cursor position, never a fixed screen corner:
 
 - **Mode** — Floating / Tray / Both (radio-style; switches live, persists to `config.json`)
 - **Tray Style** — Combined / Separate (radio-style; only takes visible effect while Mode is Tray or Both, but always settable ahead of switching into one of those — switches live, persists to `config.json`; see "Tray style: combined / separate" above)
+- **Size** — `1x (default)` / `2x` / `5x` / `10x` (radio-style; the floating widget's size multiplier, applied instantly and persisted to `config.json` as `scale`). Floating-widget-only — tray icons are OS-sized and unaffected. A hand-edited non-preset `scale` adds one extra checked entry, `3.5x (custom)`, below the presets instead of checking one of them; see "Widget size (scale)" above
 - **Sources** (v2 Phase 2 — see [`architecture-v2.en.md`](architecture-v2.en.md) "Widget: multi-source consumer") — one checkable item per configured `sources` entry, labeled by its `name` (falling back to its `url` if unnamed); unchecking pauses that source (e.g. the office PC when away) without deleting its config entry — a disabled source is never polled at all (zero requests), takes effect on the very next poll tick, and persists to `config.json`. Reads "No sources configured" (disabled placeholder) when the list is empty. Each item's label is also prefixed every poll tick with a per-source health glyph + last-success age (v2 wrap-up Pass C — see "Widget border health" above): `✓` reachable, `⏱` timing out, `✗` down; a disabled entry gets no glyph
 - **Open config…** — opens `config.json` in the OS default editor (writes the full commented template — see [`config.en.md`](config.en.md) — first if it doesn't exist yet)
-- **Reload config** — re-reads `config.json` and applies it immediately (poll/blink intervals, debounce, colors, dock corner, stale/drop minutes, mode, tray style, working effect, background opacity, border thickness/color, off style, the 4 toggles from "Lamp effects" above: `green_pulse_on_update`, `entry_pulse`, `red_escalate_minutes`, `idle_heartbeat`, plus the border-health keys from "Widget border health" above: `border_health_enabled`, `border_health_debounce_failures`, `border_degraded_color`, `border_blackout_color`) without restarting the widget
+- **Reload config** — re-reads `config.json` and applies it immediately (poll/blink intervals, debounce, colors, dock corner, stale/drop minutes, mode, tray style, scale, working effect, background opacity, border thickness/color, off style, the 4 toggles from "Lamp effects" above: `green_pulse_on_update`, `entry_pulse`, `red_escalate_minutes`, `idle_heartbeat`, plus the border-health keys from "Widget border health" above: `border_health_enabled`, `border_health_debounce_failures`, `border_degraded_color`, `border_blackout_color`) without restarting the widget
 - **Quit**
 
 ## Widget rendering — design decisions
@@ -705,6 +755,23 @@ tray/cursor position, never a fixed screen corner:
   housing itself and sets `Width`/`Height` from that `DesiredSize` instead
   (`SizeWindowToHousing()`) — WPF layout is always DIP-based, so this is
   correct at any DPI scale without extra per-DPI handling.
+- **`scale` multiplies that measured base; it never introduces a second
+  sizing model.** The size multiplier (see "Widget size (scale)" above) is a
+  `ScaleTransform` set as the housing's `LayoutTransform` plus
+  `Width`/`Height` = base × scale — and the base is deliberately measured
+  with the transform temporarily forced to `Transform.Identity`, then
+  re-measured with the real transform restored (`SizeWindowToHousing()`).
+  Rationale: whether a `FrameworkElement`'s `DesiredSize` already accounts
+  for its own `LayoutTransform` is exactly the kind of layout assumption this
+  window flavor already burned us on once (the `SizeToContent` divergence
+  just above), so the scaled size comes from explicit arithmetic on a known
+  base (82×30 × scale) rather than from trusting that detail. It also keeps
+  `scale: 1.0` byte-identical to the pre-scale behavior — Identity in both
+  measure passes, so `Width`/`Height` come straight from `DesiredSize`
+  exactly as before. The presets are a coarse ladder (1/2/5/10), not a
+  slider: an ambient indicator has a handful of useful sizes, not a
+  continuum — any in-range value is still available by hand-editing
+  `config.json`.
 - **Tray icon is raw `Shell_NotifyIcon` P/Invoke, not
   `System.Windows.Forms.NotifyIcon`.** Adding `<UseWindowsForms>true</UseWindowsForms>`
   to get `NotifyIcon` would auto-generate a `global using

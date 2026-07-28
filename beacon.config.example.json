@@ -89,6 +89,14 @@
   // Housing border stroke color (hex).
   "border_color": "#33383F",
 
+  // Floating-widget size multiplier. The settings menu's Size submenu offers
+  // 1, 2, 5 and 10; any value from 1.0 to 10.0 works when set here by hand
+  // (e.g. 3.5 -- the Size submenu then lists it as one extra checked
+  // "3.5x (custom)" entry below the presets, so the submenu always shows
+  // exactly one checkmark). Scales the floating widget only -- the tray icon(s) are sized by
+  // Windows and are unaffected.
+  "scale": 1.0,
+
   // First-run dock corner for the floating widget: top-right | top-left |
   // bottom-right | bottom-left. Only used until the widget is dragged for
   // the first time -- after that, window_x/window_y (bottom of this file)

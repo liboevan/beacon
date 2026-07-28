@@ -23,10 +23,10 @@ does the same first-run write on demand).
 
 Note: this JSONC formatting only survives until the widget's own
 read-modify-write path (`BeaconConfig.MutateConfigFile`, used by the Mode /
-Tray Style settings-menu items and by remembering the floating widget's
+Tray Style / Size settings-menu items and by remembering the floating widget's
 dragged position) next touches the file — `JsonObject` re-serialization
-doesn't preserve comments, so the first drag or Mode/Tray Style switch after
-a fresh install rewrites `config.json` as plain, comment-free JSON. Values
+doesn't preserve comments, so the first drag or Mode/Tray Style/Size switch
+after a fresh install rewrites `config.json` as plain, comment-free JSON. Values
 are preserved exactly; only the explanatory comments are lost at that point.
 Delete `config.json` and relaunch (or use "Open config…" after deleting it)
 to get the fully commented template back.
@@ -69,6 +69,7 @@ below is that field's own per-entry semantics.
 | `border_thickness` | `2.0` | Housing `Border` outline thickness in DIPs; `0` = no border. Renders even at `background_opacity: 0` (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Housing border"). Live-switchable via "Reload config" |
 | `border_color` | `"#33383F"` | Housing `Border` outline color (hex). Live-switchable via "Reload config" |
 | `off_style` | `"tinted"` | `neutral` \| `tinted` — an off lamp as flat `colors.off`, or a darkened version of its own lit color (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Off-lamp style"). Live-switchable via "Reload config" |
+| `scale` | `1.0` | Floating-widget size multiplier, clamped `1.0`–`10.0` (a NaN/Infinity value falls back to `1.0`). Scales the **floating widget only** — every lamp, gap, padding and border DIP grows together; the tray icon(s) are sized by Windows and are completely unaffected (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Widget size (scale)"). Live-switchable from the settings menu's **Size** submenu, which offers the `1x` / `2x` / `5x` / `10x` presets and persists your pick back here. Any other in-range value (e.g. `3.5`) works when hand-edited — the Size submenu then lists one extra entry, `3.5x (custom)`, below the presets and checks that instead, so the submenu always shows exactly one checkmark on the value actually in effect (clicking that entry is a no-op — it's already active). Also re-applied by "Reload config" |
 | `pin_all_desktops` | `true` | When `true`, the floating widget is pinned so it follows you to every Windows virtual desktop instead of only showing on the one it was created on (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Pin to all virtual desktops"). Best-effort — never blocks startup and never crashes the widget if it fails. Applied once at startup, not live-switchable via "Reload config" (change it and relaunch) |
 | `toast` | `"red"` | `red` \| `all` \| `off` — read by **the hook**, not the widget (see [`event-schema.en.md`](event-schema.en.md) "Toasts (hook side effect)") |
 | `sources` | `[]` | A list of `{ "name", "url", "token", "enabled" }` entries, polled as `GET {url}/sessions` (with `Authorization: Bearer <token>`) instead of reading the local sessions directory directly. Empty (default) = local-dir mode, unchanged from v1 — still a supported fallback. Non-empty = poll every ENABLED source concurrently (each with its own short timeout, v2 Phase 2), merge all sessions by `host`+`sid`, and tag the context label by host/source. `name` is a short display label for the settings menu's Sources submenu (falls back to `url` if omitted). `enabled` (default `true`, v2 Phase 2) lets you pause one source — e.g. the office PC when away — from that submenu without deleting its entry; a disabled source is never polled at all (zero requests), live-switchable, persists to `config.json`. A source that fails/times out this tick contributes zero sessions this tick without affecting any other source (never shows stale data as live). See [`serve.en.md`](serve.en.md) (running `beacon-serve`) and [`architecture-v2.en.md`](architecture-v2.en.md) "Widget: multi-source consumer" |
@@ -93,11 +94,12 @@ state→lamp mapping.
 
 There is no settings UI for the colors/timing keys by design — edit the
 JSON file directly (or use the settings menu's "Open config…" shortcut).
-`mode` has a dedicated live UI control (the settings menu's Mode submenu);
-every other rendering-related key here (`background_opacity`,
+`mode`, `tray_style` and `scale` have dedicated live UI controls (the
+settings menu's Mode / Tray Style / Size submenus); every other
+rendering-related key here (`background_opacity`,
 `border_thickness`/`border_color`, `off_style`, ...) applies live via the
-settings menu's "Reload config" instead, since switching `mode` specifically
-is common enough to warrant its own submenu. `window_x`/`window_y`
+settings menu's "Reload config" instead, since those three specifically are
+common enough to warrant their own submenus. `window_x`/`window_y`
 are the one pair that's neither — the widget manages them itself entirely
 via dragging (see "Window position" below).
 

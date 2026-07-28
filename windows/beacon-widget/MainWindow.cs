@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -20,8 +21,8 @@ namespace Beacon;
 // widens. See docs/lamp-semantics.md "Effects (the widget's side)".
 //
 // Also doubles as the tray-icon host and the owner of the shared
-// right-click settings menu (Mode / Tray Style / Sources / Open config /
-// Reload config / Quit) -- see "mode"/"tray_style"/"sources" in
+// right-click settings menu (Mode / Tray Style / Size / Sources / Open config
+// / Reload config / Quit) -- see "mode"/"tray_style"/"scale"/"sources" in
 // BeaconConfig and TrayIcon.cs.
 //
 // "background_opacity" in BeaconConfig controls only the housing Border's
@@ -50,6 +51,15 @@ public sealed class MainWindow : Window
     private readonly ContextMenu _menu;
     private (MenuItem Item, string Mode)[] _modeItems = Array.Empty<(MenuItem, string)>();
     private (MenuItem Item, string Style)[] _trayStyleItems = Array.Empty<(MenuItem, string)>();
+    // "Size" submenu (config "scale" -- see ApplyScale): a fixed set of
+    // multiplier presets, same fixed-item/refresh-the-checkmarks shape as
+    // Mode/Tray Style above. _scaleCustomItem is a single DISABLED row added
+    // only while the active scale matches no preset (a hand-edited
+    // config.json value like 3.5) so the menu still shows what's in effect
+    // instead of silently looking like 1x -- see RefreshScaleChecks.
+    private MenuItem _scaleMenu = new() { Header = "Size" };
+    private (MenuItem Item, double Scale)[] _scaleItems = Array.Empty<(MenuItem, double)>();
+    private MenuItem? _scaleCustomItem;
     // "Sources" submenu (v2 Phase 2): one checkable item per configured
     // `sources` entry, rebuilt whenever the source LIST itself changes
     // (startup, and ReloadConfig -- see RefreshSourcesMenu) since, unlike
@@ -174,7 +184,10 @@ public sealed class MainWindow : Window
         Content = _housing;
         ApplyBackgroundOpacity();
         ApplyBorder();
-        SizeWindowToHousing();
+        // Sizes the window (and applies config "scale" if it isn't 1) --
+        // supersedes the bare SizeWindowToHousing() call this replaces; at
+        // scale 1.0 the two are equivalent by construction (see ApplyScale).
+        ApplyScale();
 
         // Draggable: left-click anywhere on the strip moves the window.
         // DragMove() blocks until the drag ends (mouse-up), so persisting
@@ -497,11 +510,71 @@ public sealed class MainWindow : Window
     // recompute -- only the Window's own SizeToContent codepath introduced
     // the scale-dependent error; measuring a FrameworkElement never went
     // through it.
+    //
+    // Scale (config "scale", default 1.0) multiplies that measured base size
+    // rather than adding a second, independent sizing model: the housing gets
+    // a ScaleTransform as its LayoutTransform (so every lamp, gap, padding
+    // and border DIP grows together, with no per-element tuning), and this
+    // method sets the window to base * scale.
+    //
+    // The base is deliberately measured with the transform temporarily forced
+    // to Transform.Identity, and only then re-measured with the real
+    // transform restored. Reason: whether a FrameworkElement's DesiredSize
+    // already includes its own LayoutTransform is exactly the kind of
+    // assumption this window flavor has already burned us on once -- the
+    // SizeToContent divergence documented above proves Window-level auto
+    // sizing can't be trusted here, so the fix must not lean on a second,
+    // untested layout assumption to compute the scaled size. Measuring the
+    // base under Identity makes the arithmetic explicit and deterministic
+    // (82x30 * scale), independent of that detail, and keeps scale 1.0
+    // byte-identical to the pre-scale behavior: Identity in both passes, so
+    // Width/Height come straight from DesiredSize exactly as before.
     private void SizeWindowToHousing()
     {
+        var scaled = _housing.LayoutTransform;
+
+        _housing.LayoutTransform = Transform.Identity;
         _housing.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        Width = _housing.DesiredSize.Width;
-        Height = _housing.DesiredSize.Height;
+        var baseSize = _housing.DesiredSize; // 82x30 DIP -- see MakeDot/Padding above
+
+        // Restore the real transform and re-measure, so the element is left
+        // with layout state consistent with what actually renders (never the
+        // temporary Identity pass used for the arithmetic above).
+        _housing.LayoutTransform = scaled;
+        _housing.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        var target = ScaledWindowSize(baseSize, _cfg.Scale);
+        Width = target.Width;
+        Height = target.Height;
+    }
+
+    // The window-size arithmetic behind SizeWindowToHousing, as a pure
+    // function of (base measured housing size, raw scale): normalizes the
+    // scale through the same BeaconConfig.NormalizeScale the loader and the
+    // Size submenu use, then multiplies both axes. Extracted as an internal
+    // static (same precedent as ResetSharedMenuPlacement) so
+    // Program.cs's --selftest-scale can verify 82x30 -> 164x60 at 2x /
+    // 820x300 at 10x headlessly, with no window or Dispatcher involved.
+    internal static Size ScaledWindowSize(Size baseSize, double scale)
+    {
+        var s = BeaconConfig.NormalizeScale(scale);
+        return new Size(baseSize.Width * s, baseSize.Height * s);
+    }
+
+    // Applies config "scale" to the floating widget: identity transform at
+    // 1.0 (so the default path allocates/animates nothing new), a uniform
+    // ScaleTransform otherwise, then re-runs the explicit window sizing.
+    // PositionWindow() afterwards is not cosmetic -- a widget that just grew
+    // (e.g. 1x -> 10x) from a saved position near a screen edge would
+    // otherwise hang off the work area; PositionWindow re-clamps it back on,
+    // reusing the exact same clamp that protects a saved position after a
+    // display-configuration change.
+    private void ApplyScale()
+    {
+        var s = BeaconConfig.NormalizeScale(_cfg.Scale);
+        _housing.LayoutTransform = s == 1.0 ? Transform.Identity : new ScaleTransform(s, s);
+        SizeWindowToHousing();
+        PositionWindow();
     }
 
     // Restores the widget's position: the last dragged position from
@@ -615,6 +688,23 @@ public sealed class MainWindow : Window
         trayStyleMenu.Items.Add(combinedItem);
         trayStyleMenu.Items.Add(separateItem);
 
+        // Size -- floating-widget size multiplier (config "scale"). Same
+        // fixed-items + refresh-the-checkmarks shape as Tray Style above; the
+        // presets are the only values offered here, while config.json itself
+        // accepts anything in BeaconConfig.MinScale..MaxScale (a non-preset
+        // value shows up as ONE EXTRA checked entry appended below the presets
+        // -- see RefreshScaleChecks).
+        _scaleMenu = new MenuItem { Header = "Size" };
+        _scaleItems = ScalePresets
+            .Select(preset => (Item: new MenuItem { Header = FormatScaleLabel(preset), IsCheckable = true }, Scale: preset))
+            .ToArray();
+        foreach (var (item, scale) in _scaleItems)
+        {
+            item.Click += (_, _) => SetScale(scale);
+            _scaleMenu.Items.Add(item);
+        }
+        RefreshScaleChecks();
+
         // "Sources" submenu (v2 Phase 2 -- see docs/architecture-v2.md
         // "挂件:多源消费者"): built here once, then rebuilt in place (same
         // MenuItem instance, Items cleared/repopulated) whenever the source
@@ -643,6 +733,7 @@ public sealed class MainWindow : Window
 
         menu.Items.Add(modeMenu);
         menu.Items.Add(trayStyleMenu);
+        menu.Items.Add(_scaleMenu);
         menu.Items.Add(_sourcesMenu);
         menu.Items.Add(openConfigItem);
         menu.Items.Add(reloadConfigItem);
@@ -702,6 +793,95 @@ public sealed class MainWindow : Window
         BeaconConfig.SaveTrayStyle(style);
         RefreshTrayStyleChecks();
         ApplyMode();
+    }
+
+    // The size multipliers the settings menu's Size submenu offers, in menu
+    // order. Deliberately a short, coarse ladder (1x for the default compact
+    // strip, 2x for a comfortably visible one, 5x/10x for "glanceable from
+    // across the room" / a secondary display) rather than a fine-grained
+    // slider -- an ambient indicator has a handful of useful sizes, not a
+    // continuum. config.json still accepts any value in
+    // BeaconConfig.MinScale..MaxScale for anyone who wants an in-between one.
+    // internal (not private) so Program.cs's --selftest-scale can assert this
+    // exact list, same precedent as ResetSharedMenuPlacement.
+    internal static readonly double[] ScalePresets = { 1.0, 2.0, 5.0, 10.0 };
+
+    // Preset-match tolerance: a scale coming from config.json is a
+    // JSON-parsed double, so an exact == against a literal preset is fragile
+    // in principle (a hand-typed 2.0000000001 should still read as "2x")
+    // even though a plainly-written 2 or 2.0 does compare exactly.
+    private const double ScaleMatchEpsilon = 1e-9;
+
+    // Menu label for a scale value: "1x (default)" for the default, "2x" /
+    // "10x" otherwise (and "3.5x" for a hand-edited in-between value).
+    // Invariant culture so the decimal separator is a "." in every locale,
+    // matching how the value is written in config.json.
+    private static string FormatScaleLabel(double scale) =>
+        scale == 1.0
+            ? "1x (default)"
+            : $"{scale.ToString("0.##", CultureInfo.InvariantCulture)}x";
+
+    // Checks whichever preset matches the active scale -- and, when none does
+    // (a hand-edited config.json value like 3.5), appends ONE EXTRA entry for
+    // that value, "3.5x (custom)", and checks THAT instead. So the submenu
+    // always shows exactly one checkmark, on the value actually in effect: a
+    // custom scale reads as a real (if temporary) fifth choice rather than as
+    // "nothing is selected". It's checkable and enabled like the presets, but
+    // clicking it is a deliberate no-op beyond restoring its own checkmark
+    // (WPF toggles IsChecked on click) -- it's already the active value, so
+    // there is nothing to apply and no reason to rewrite config.json.
+    //
+    // The extra entry is added/updated/removed here rather than at build time,
+    // because "Reload config" can move the scale between a preset and a
+    // custom value in either direction (same reason RefreshSourcesMenu
+    // rebuilds instead of only re-checking).
+    private void RefreshScaleChecks()
+    {
+        var active = BeaconConfig.NormalizeScale(_cfg.Scale);
+        var matchedPreset = false;
+        foreach (var (item, preset) in _scaleItems)
+        {
+            var isMatch = Math.Abs(preset - active) < ScaleMatchEpsilon;
+            item.IsChecked = isMatch;
+            matchedPreset |= isMatch;
+        }
+
+        if (matchedPreset)
+        {
+            if (_scaleCustomItem is not null)
+            {
+                _scaleMenu.Items.Remove(_scaleCustomItem);
+                _scaleCustomItem = null;
+            }
+            return;
+        }
+
+        if (_scaleCustomItem is null)
+        {
+            _scaleCustomItem = new MenuItem { IsCheckable = true };
+            // Re-assert the checkmark WPF just toggled off; the active scale is
+            // unchanged, so nothing is applied or persisted (see this method's
+            // comment). Guarded against re-entrancy by construction: the click
+            // handler only ever calls back into RefreshScaleChecks, which
+            // raises no events of its own.
+            _scaleCustomItem.Click += (_, _) => RefreshScaleChecks();
+            _scaleMenu.Items.Add(_scaleCustomItem);
+        }
+        _scaleCustomItem.Header = $"{FormatScaleLabel(active)} (custom)";
+        _scaleCustomItem.IsChecked = true;
+    }
+
+    // Applies live: normalizes (so a preset can never write an out-of-range
+    // value), persists to config.json, refreshes the checkmarks, then
+    // re-renders through ApplyScale() -- same
+    // mutate-_cfg / Save* / Refresh* / Apply* shape as SetMode/SetTrayStyle.
+    private void SetScale(double scale)
+    {
+        var s = BeaconConfig.NormalizeScale(scale);
+        _cfg.Scale = s;
+        BeaconConfig.SaveScale(s);
+        RefreshScaleChecks();
+        ApplyScale();
     }
 
     // Rebuilds the "Sources" submenu's items from scratch against the
@@ -824,8 +1004,12 @@ public sealed class MainWindow : Window
 
         ApplyBackgroundOpacity();
         ApplyBorder();
+        // Picks up a hand-edited "scale" on reload (and re-clamps the window
+        // onto the work area if it grew) -- see ApplyScale.
+        ApplyScale();
         RefreshModeChecks();
         RefreshTrayStyleChecks();
+        RefreshScaleChecks();
         RefreshSourcesMenu();
         ApplyMode();
         _ = PollAsync(); // fire-and-forget: PollAsync never throws (see its own contract)

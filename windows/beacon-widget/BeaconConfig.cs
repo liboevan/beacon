@@ -70,6 +70,19 @@ public sealed class BeaconConfig
     public string BorderColor = "#33383F"; // housing Border stroke color -- a deep slate frame, more traffic-light-housing-like than a light outline
     public string OffStyle = "tinted";  // neutral | tinted -- neutral: off lamp = colors.off; tinted: off lamp = a darkened version of its own lit color (traffic-light-style unlit lens)
     public bool PinAllDesktops = true;  // pin the floating widget so it follows you across every Windows virtual desktop, instead of only showing on the one it was created on. Best-effort (undocumented Windows COM surface) -- see VirtualDesktopPin.cs; a failure here never blocks or crashes the widget, it just stays on its current desktop like before this key existed. Tray icons are unaffected -- they're already cross-desktop.
+
+    // Floating-widget size multiplier (config key "scale"), clamped
+    // MinScale..MaxScale -- see NormalizeScale below and
+    // MainWindow.ApplyScale/SizeWindowToHousing. Applied as a LayoutTransform
+    // on the housing plus a matching explicit window Width/Height, so every
+    // lamp/border/padding DIP scales together with no per-element tuning. The
+    // settings menu's Size submenu offers 1/2/5/10 (MainWindow.ScalePresets),
+    // but any value in range is honored from a hand-edited config.json.
+    // Floating widget ONLY -- tray icon dimensions are chosen by Windows
+    // (notification-area icon size), so the tray surface is unaffected by
+    // this key, same "floating-only" precedent as working_effect.
+    public double Scale = 1.0;
+
     public BeaconColors Colors = new();
 
     // ---- v2 polish lamp effects (see docs/lamp-semantics.md and
@@ -222,6 +235,29 @@ public sealed class BeaconConfig
         }
     }
 
+    // Accepted range for the "scale" key above. 1.0 is the floor by design:
+    // the widget is already sized to its own measured content (82x30 DIP --
+    // see MainWindow.SizeWindowToHousing), and shrinking below that produces
+    // lamps too small to read at a glance, which defeats the whole point of
+    // an ambient indicator. 10x is a generous ceiling that still fits a
+    // 1080p work area, and bounds the window size a malformed/typo'd value
+    // can ever produce.
+    internal const double MinScale = 1.0;
+    internal const double MaxScale = 10.0;
+
+    // Normalizes a raw "scale" value to something the renderer can always
+    // use: NaN/Infinity fall back to 1.0 (the default -- a nonsense value
+    // must never produce a nonsense window size), then the result is clamped
+    // to MinScale..MaxScale. Factored out of Load()'s validation block so
+    // both the live menu path (MainWindow.SetScale/ApplyScale) and the
+    // headless --selftest-scale run exercise the exact same normalization,
+    // with no window or Dispatcher involved.
+    internal static double NormalizeScale(double scale)
+    {
+        if (double.IsNaN(scale) || double.IsInfinity(scale)) return 1.0;
+        return Math.Clamp(scale, MinScale, MaxScale);
+    }
+
     public static string BeaconRoot =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".beacon");
 
@@ -325,6 +361,14 @@ public sealed class BeaconConfig
 
   // Housing border stroke color (hex).
   ""border_color"": ""#33383F"",
+
+  // Floating-widget size multiplier. The settings menu's Size submenu offers
+  // 1, 2, 5 and 10; any value from 1.0 to 10.0 works when set here by hand
+  // (e.g. 3.5 -- the Size submenu then lists it as one extra checked
+  // ""3.5x (custom)"" entry below the presets, so the submenu always shows
+  // exactly one checkmark). Scales the floating widget only -- the tray icon(s) are sized by
+  // Windows and are unaffected.
+  ""scale"": 1.0,
 
   // First-run dock corner for the floating widget: top-right | top-left |
   // bottom-right | bottom-left. Only used until the widget is dragged for
@@ -515,6 +559,7 @@ public sealed class BeaconConfig
             if (root.TryGetProperty("transparent", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False))
                 cfg.BackgroundOpacity = v.GetBoolean() ? 0.0 : 1.0;
             if (root.TryGetProperty("background_opacity", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dbo)) cfg.BackgroundOpacity = dbo;
+            if (root.TryGetProperty("scale", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dsc)) cfg.Scale = dsc;
             if (root.TryGetProperty("border_thickness", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dbt)) cfg.BorderThickness = dbt;
             if (root.TryGetProperty("border_color", out v) && v.ValueKind == JsonValueKind.String) cfg.BorderColor = v.GetString() ?? cfg.BorderColor;
             if (root.TryGetProperty("off_style", out v) && v.ValueKind == JsonValueKind.String) cfg.OffStyle = v.GetString() ?? cfg.OffStyle;
@@ -593,6 +638,13 @@ public sealed class BeaconConfig
         if (double.IsNaN(cfg.BackgroundOpacity) || double.IsInfinity(cfg.BackgroundOpacity)) cfg.BackgroundOpacity = 1.0;
         cfg.BackgroundOpacity = Math.Clamp(cfg.BackgroundOpacity, 0.0, 1.0);
 
+        // scale: same NaN/Infinity-then-clamp shape as background_opacity
+        // above, but with its own range (MinScale..MaxScale) -- see
+        // NormalizeScale, which the live menu path reuses so a value coming
+        // from the file and a value coming from a menu click can never
+        // normalize differently.
+        cfg.Scale = NormalizeScale(cfg.Scale);
+
         // border_thickness: 0 is a valid "no border" -- only guard negative/
         // NaN/Infinity, falling back to the 2.0 default rather than clamping
         // toward 0 (a bad value shouldn't silently look like "no border").
@@ -626,8 +678,9 @@ public sealed class BeaconConfig
     }
 
     // Shared read-modify-write plumbing for the small set of keys the
-    // widget itself ever writes back (mode, window position): read the
-    // existing config.json (or start a fresh object if missing/malformed),
+    // widget itself ever writes back (mode, tray_style, a source's enabled
+    // flag, scale, window position): read the existing config.json (or start
+    // a fresh object if missing/malformed),
     // apply `mutate`, then write via temp-file-then-rename (atomic on the
     // same volume, same pattern the hook uses for session files -- see
     // SessionStore.cs). Best-effort / never throws: a failed read or write
@@ -689,6 +742,14 @@ public sealed class BeaconConfig
     // settings menu's Tray Style submenu (Combined / Separate).
     public static void SaveTrayStyle(string trayStyle) =>
         MutateConfigFile(obj => obj["tray_style"] = trayStyle);
+
+    // Persists just the "scale" key back to config.json, same
+    // preserve-everything-else contract as SaveMode. Called from the
+    // settings menu's Size submenu (1x / 2x / 5x / 10x -- see
+    // MainWindow.SetScale), which is why this is one of the few keys the
+    // widget writes itself rather than only reading.
+    public static void SaveScale(double scale) =>
+        MutateConfigFile(obj => obj["scale"] = scale);
 
     // Persists one "sources" entry's "enabled" flag back to config.json
     // (v2 Phase 2 -- see docs/architecture-v2.md), same
