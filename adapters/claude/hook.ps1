@@ -3,7 +3,9 @@
   Beacon hook -- native Windows Claude Code adapter.
 
 .DESCRIPTION
-  Same behavior, schema, and never-raise contract as adapters/claude/hook.sh
+  Same events, file format and never-raise contract as adapters/claude/hook.sh,
+  with an earlier set of state rules -- see docs/event-schema.en.md "Hook variant
+  parity"
   (see docs/event-schema.md "The per-session sid file (the contract)", and
   docs/lamp-semantics.md for the full state machine) -- but for Claude Code
   running NATIVELY on Windows (no WSL involved).
@@ -126,6 +128,8 @@ try {
         "<task-notification",
         "<system-reminder",
         "[system notification",
+        "<agent-message",
+        "another claude session sent a message",
         "not user input"  # substring match, not a prefix -- see below
     )
 

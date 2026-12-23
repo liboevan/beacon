@@ -53,17 +53,18 @@ below is that field's own per-entry semantics.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `_options` | *(reference)* | Documentation-only field listing the allowed values for the string-enum keys (`mode`, `tray_style`, `off_style`, `working_effect`, `toast`). Ignored by the loader and **preserved across the widget's config rewrites**, so the choices stay visible in your `config.json` |
+| `_options` | *(reference)* | Documentation-only field listing the allowed values for the string-enum keys (`mode`, `tray_style`, `language`, `off_style`, `working_effect`, `toast`). Ignored by the loader and **preserved across the widget's config rewrites**, so the choices stay visible in your `config.json` |
 | `poll_interval_ms` | `1500` | How often the widget re-scans the sessions dir |
 | `blink_interval_ms` | `500` | On/off toggle period for a blinking lamp |
 | `debounce_ms` | `1200` | Minimum time a raw lamp value must hold before it's displayed |
 | `dock_corner` | `"top-right"` | `top-right` \| `top-left` \| `bottom-right` \| `bottom-left` — first-run default dock position, with a ~36px margin from the screen edge. Only used until the widget is dragged for the first time; after that, `window_x`/`window_y` (below) take over |
-| `stale_minutes` | `15` | Minutes with no update before a session stops counting toward any lamp. **Does not apply to a `working` session** -- see `working_max_minutes` below (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware staleness") |
-| `drop_minutes` | `20` | Minutes with no update before a session's file is deleted. **Does not apply to a `working` session** -- see `working_max_minutes` below |
+| `stale_minutes` | `15` | Minutes with no update before a session stops counting toward any lamp. **Does not apply to a `working` session** -- see `working_max_minutes` below (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware staleness"). In serve mode it also does not apply to a live session waiting for a specific answer |
+| `drop_minutes` | `20` | Minutes with no update before a session's file is deleted. **Does not apply to a `working` session** -- see `working_max_minutes` below. In serve mode a session whose process is alive never leaves; HTTP sources are only filtered out of the widget, no file is deleted |
 | `working_max_minutes` | `720` | Separate safety cap (minutes), for `working` sessions ONLY: a `working` session's real terminator is the hook's `Stop` event, not a timeout, so it ignores the two short cutoffs above entirely and instead stops counting toward the lamp / gets its file dropped only after this many minutes with no update -- generous by design, so a long real task is never misjudged, and only a truly-dead hook (`Stop` never fired) eventually gets cleaned up. `0` = never expires (a `working` session's file is never age-dropped). See [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware staleness" |
 | `done_blink_seconds` | `6` | How long amber blinks right when a session enters `bg_done`, before settling to solid (indefinitely, until the session leaves `bg_done` or goes stale) |
 | `mode` | `"both"` | `floating` \| `tray` \| `both` — which surface(s) render (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Surfaces: floating / tray / both"). Live-switchable from the settings menu |
 | `tray_style` | `"combined"` | `combined` \| `separate` — one mini 3-lamp tray icon, or 3 independent full-size single-lamp tray icons (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Tray style: combined / separate"). Only relevant when `mode` is `tray` or `both`. Live-switchable from the settings menu's Tray Style submenu |
+| `language` | `"auto"` | `auto` \| `zh` \| `en` — language of the menu, the queue, the hover tip and the lamp guide; `auto` follows the Windows display language. Live-switchable from the settings menu. Toasts, which the hook fires, stay English |
 | `working_effect` | `"solid"` | `solid` \| `pulse` — how the green lamp renders while lit on the **floating widget** (flat color, or a slow breathing fade); the tray icon's mini-lamp always renders green flat regardless |
 | `background_opacity` | `1.0` | Housing `Border` **background alpha only**, clamped `0.0`–`1.0` (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Background opacity"). `0` = fully transparent backplate (only border + solid lamps visible), `1` = opaque backplate. The 3 lamp dots always stay fully opaque regardless of this value. Live-switchable via "Reload config". Replaces the old `transparent` bool and whole-window `opacity` key (both removed — a legacy `transparent: true` in an existing config.json is still read as a fallback, mapped to `background_opacity: 0`) |
 | `border_thickness` | `2.0` | Housing `Border` outline thickness in DIPs; `0` = no border. Renders even at `background_opacity: 0` (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Housing border"). Live-switchable via "Reload config" |
@@ -76,7 +77,7 @@ below is that field's own per-entry semantics.
 | `window_x` / `window_y` | unset | The floating widget's last dragged screen position. Not meant to be hand-edited — the widget writes these itself on drag-end (see "Window position" below) and reads them back on next launch. Unset (the default, e.g. on a fresh install) means "use `dock_corner` instead" |
 | `green_pulse_on_update` | `true` | When a session stays `working` (green already solid) but its record `ts` advances between polls, the green lamp briefly pulses ~3x then settles back to solid (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Lamp effects (v2 polish)" → "Green-pulse"). Floating widget only. Live-switchable via "Reload config" |
 | `entry_pulse` | `true` | One brief pulse when a lamp's committed effect turns on from off; red/amber already have their own on-entry blink, so this is mainly visible the first time green lights (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Entry-pulse"). Floating widget only. Live-switchable via "Reload config" |
-| `red_escalate_minutes` | `5` | A `waiting` (red) session left unattended past this many minutes gets its blink escalated one step (brighter, `BeaconConfig.Brighten`) — one step only, never escalates further. `0` = disabled. Based on the widget's own "first observed this session as waiting" clock, not the record's `ts` (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Red-escalation" for why). Applies to both the floating widget and both tray styles. Live-switchable via "Reload config" |
+| `red_escalate_minutes` | `5` | A session waiting for a specific answer (permission, question, decision) left unattended past this many minutes gets its blink escalated one step (brighter, `BeaconConfig.Brighten`) — one step only, never escalates further. `0` = disabled. Based on the widget's own "first saw this session urgent" clock, not the record's `ts` (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Red-escalation" for why). Applies to both the floating widget and both tray styles. Live-switchable via "Reload config" |
 | `idle_heartbeat` | `true` | When all 3 lamps are off, a very faint/slow "alive" breathing effect layers onto all 3 dots, so you can tell the widget is running vs frozen/crashed (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Idle heartbeat"). Floating widget only — the tray's redraw model has no continuous-animation mechanism. Only plays when `border_health_enabled` sources report **≥1 healthy** (see below) — an all-sources-down widget never shows this reassuring "all calm" pulse. Live-switchable via "Reload config" |
 | `border_health_enabled` | `true` | Master on/off for the housing border's reachability channel (see [`lamp-semantics.en.md`](lamp-semantics.en.md) "Widget border health"). `false` = the border always shows the plain `border_color` look regardless of source health, and `idle_heartbeat` falls back to its pre-existing "all lamps off" trigger, ungated by source health — a full opt-out to the exact behavior from before this feature existed. Live-switchable via "Reload config" |
 | `border_health_debounce_failures` | `3` | Consecutive failed polls required before a source is DECLARED down (debounced, so one blip never flips the border). Recovery is always immediate on the very next successful poll, regardless of this value. Clamped to `>=1` |
@@ -94,18 +95,19 @@ state→lamp mapping.
 
 There is no settings UI for the colors/timing keys by design — edit the
 JSON file directly (or use the settings menu's "Open config…" shortcut).
-`mode`, `tray_style` and `scale` have dedicated live UI controls (the
-settings menu's Mode / Tray Style / Size submenus); every other
+`mode`, `tray_style`, `scale` and `language` have dedicated live UI controls (the
+settings menu's Mode / Tray Style / Size / Language submenus); every other
 rendering-related key here (`background_opacity`,
 `border_thickness`/`border_color`, `off_style`, ...) applies live via the
-settings menu's "Reload config" instead, since those three specifically are
+settings menu's "Reload config" instead, since those four specifically are
 common enough to warrant their own submenus. `window_x`/`window_y`
 are the one pair that's neither — the widget manages them itself entirely
 via dragging (see "Window position" below).
 
 ## Window position
 
-The floating widget remembers where you last dragged it. On drag-end
+The floating widget remembers where you last dragged it; a click that does not
+move it opens the [attention queue](attention-queue.en.md). On drag-end
 (mouse-up after a drag), it writes its current `Left`/`Top` back to
 `config.json` as `window_x`/`window_y` (same read-modify-write-preserving-
 other-keys pattern `mode` uses — see `BeaconConfig.SaveWindowPosition`).
@@ -119,4 +121,3 @@ widget permanently off-screen.
 Before the widget has ever been dragged (fresh install, or `window_x`/
 `window_y` absent from `config.json`), it falls back to `dock_corner` with a
 comfortable default margin (see the config table above).
-</content>

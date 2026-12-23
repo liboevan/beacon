@@ -32,10 +32,9 @@ Everything else (`sid`, `who`, `task`, `state`, `ts`, `cwd`, `msg`) is
 tool-agnostic and produced by the shared engine from the envelope you hand
 it (see below) -- you never construct the sid-file JSON yourself.
 
-## The state model: working / waiting / bg_done
+## The state model: working / waiting / bg_done / idle
 
-Three states, not two -- see `docs/lamp-semantics.md` for the full spec and
-worked examples. In short:
+See `docs/lamp-semantics.en.md` for the full spec and worked examples. In short:
 
 - **`working`** (green) -- your tool is actively doing something: a main
   turn in progress, or a background subtask still running.
@@ -47,6 +46,8 @@ worked examples. In short:
   "something happened while you weren't looking" signal -- don't skip it in
   favor of just `working`/`waiting`; it's the whole reason Beacon has three
   lights instead of two.
+- **`idle`** (no lamp) -- the reply declared everything done. Written only by the
+  shared bash engine, when a reply ends with the `🦀` closing mark.
 
 ## The 7 generic lifecycle ops
 
@@ -62,28 +63,21 @@ seven (a tool with no subagent/subtask concept just never emits
 | Op | When to call it | What it does |
 |----|-------------------|----------------|
 | `turn_start` | Your tool begins processing a new user request. | Marks `main_turn=working`, sets `state=working`, sets `task` from the request text (or preserves the existing one if you flag it as tool-internal noise -- see `task_opaque` below). Clears any prior `waiting`/`bg_done`, and clears `reason` (see below). |
-| `notify` | Your tool needs human input/attention RIGHT NOW (mid-turn) or is idly nudging that it's still waiting. | Computes `waiting` vs `working` from whether it's mid-turn and whether a subtask is still active -- see `docs/lamp-semantics.md`'s Notification row for the exact rule, including the bg_done-persists-through-idle-notifications guard. When it writes `waiting`, also sets `reason` -- `"permission"` for a genuine mid-turn ask, `"phase_done"` for an idle nudge after the turn already ended. |
-| `turn_end` | Your tool finishes processing the current request. | Marks `main_turn=ended`. `state` becomes `waiting` (with `reason="phase_done"`) if nothing's still running, else stays `working` (`reason` cleared). Sets `msg` from a short summary/last-output snippet. |
-| `subagent_start` | A background subtask begins. | Adds it to the active count; `state` stays/becomes `working`, `reason` cleared. |
-| `subagent_stop` | A background subtask ends. | Removes it from the count; `state` becomes `bg_done` if that was the last one AND the main turn already ended, else `working` -- either way `reason` is cleared (it only ever qualifies `waiting`). |
-| `touch` | Any mid-turn activity signal your tool has that ISN'T one of the ops above (e.g. a tool-call/step event) -- see "Keep-alive pattern" below. | Re-stamps `ts` to now on the EXISTING session record. Never creates a new record, never changes `state`/`who`/`cwd`/`task`/`msg`/`reason` -- a silent no-op if no record exists yet for this `sid`. Never toasts. |
+| `notify` | Your tool needs human input/attention RIGHT NOW (mid-turn) or is idly nudging that it's still waiting. | With `notify_kind: "permission"`, writes `waiting` / `permission`. Any other call never overrides a conclusion already reached; with nothing on file to respect, it writes `waiting` or `working` from whether a turn is open and a subtask is active. |
+| `turn_end` | Your tool finishes processing the current request. | Marks `main_turn=ended` and picks `state` / `reason` from the closing mark and what is still running -- see `docs/lamp-semantics.en.md` "How the end of a turn is judged". Sets `msg` from a short last-output snippet. |
+| `subagent_start` | A background subtask begins. | Adds it to the active count; `state` becomes `working`, unless the session is `waiting`. |
+| `subagent_stop` | A background subtask ends. | Removes it from the count; `state` becomes `bg_done` if nothing else runs AND the main turn already ended, else `working`. No change when the start was never reported, or the session is `waiting` / `idle` -- so always report the start. |
+| `touch` | Any mid-turn activity signal your tool has that ISN'T one of the ops above (e.g. a tool-call/step event) -- see "Keep-alive pattern" below. | Re-stamps `ts` on the EXISTING record; a silent no-op if there is none. Changes `state` only when you send the optional tool keys (see "Optional envelope keys"). Never toasts. |
 | `session_end` | Your tool's session/conversation closes or exits (if your tool's harness has an equivalent lifecycle hook -- optional, see "Closing the loop: session_end" below). | Deletes the sid file AND this session's private bookkeeping (best-effort, silent no-op if either is already gone). A closed session should contribute to no lamp at all. Never toasts, never writes a record. |
 
 If your tool has no notion of "subtasks" at all, you simply never call
 `subagent_start`/`subagent_stop` -- the count stays 0 forever and the state
 machine degrades gracefully to a plain working/waiting toggle.
 
-## `reason`: qualifying *why* a session is `waiting`
+## `reason`
 
-`waiting` (red) can mean two different things -- a genuine mid-turn
-permission/input ask, or a routine "the turn just ended, your move" -- and
-the sid file's `reason` field distinguishes them (see
-`docs/event-schema.md` "reason" for the full field reference). Only `notify`
-and `turn_end` ever set it to a non-empty value (`"permission"` or
-`"phase_done"`); every other op that decides a state (`turn_start`,
-`subagent_start`, `subagent_stop`) clears it to `""`, since `reason` only
-ever qualifies `waiting`. `touch` leaves it untouched, same as every other
-field it doesn't own.
+The shared engine sets `reason`; an adapter never does. Values:
+`docs/lamp-semantics.en.md` "`reason`: qualifying a state".
 
 ## Closing the loop: `session_end`
 
@@ -111,8 +105,7 @@ terminator is your `turn_end`-equivalent event, never a timeout (see
 including the widget-side `working_max_minutes` safety net this pairs
 with). `touch` is the cheapest possible fix: it only moves `ts`, so binding
 it liberally to any frequent, low-cost mid-turn event is safe and
-recommended -- it never fabricates a state transition, so there's no
-downside to over-binding it.
+recommended -- without the optional tool keys it never changes the state.
 
 ## The normalized envelope
 
@@ -131,6 +124,20 @@ header (PowerShell) -- they're the same shape:
   "task_opaque": false
 }
 ```
+
+### Optional envelope keys
+
+Read by the bash engine only. Leave out what your tool cannot supply; the engine
+then falls back to the simpler rule.
+
+| Key | Op | Effect |
+|---|---|---|
+| `notify_kind` | `notify` | `"permission"` always turns red; `"idle"` is a nudge. During an open turn, `"idle"` marks the turn as finished (it was interrupted); a call without the key counts as a permission request, unless a conclusion is already on file |
+| `running_agents`, `running_other` | `turn_end` (`running_other` also on `subagent_stop`) | The ids still running and the count of other background tasks. Replaces start/stop counting, which drifts when an event is missed |
+| `tool_phase`, `tool_id`, `in_subagent` | `touch` | `"pre"` / `"post"`, the call's id, and whether a subagent made it. Lets red clear once a prompt is answered; without them it stays until the next op that changes state |
+| `ask_user` | `touch` | The question's text, when the tool call itself asks the user. Turns red |
+| `name` | any | The row's name in the queue |
+| `zellij_session`, `zellij_pane`, `distro` | any | Where the session runs, for the jump (`docs/attention-queue.en.md`) |
 
 You never truncate `task`/`msg` yourself -- hand over the raw text and the
 shared engine truncates it (task to ~40 chars, msg to ~110 with an ellipsis)
@@ -179,7 +186,7 @@ source "$LIB_DIR/beacon-adapter.sh"
 input=$(cat 2>/dev/null)                       # read your tool's payload
 state_dir="${TMPDIR:-/tmp}/claude-beacon"        # or your own scratch dir
 mkdir -p "$state_dir" 2>/dev/null
-beacon_lib_debug_log "$state_dir" "$input"
+beacon_lib_debug_log "$state_dir" "$input"        # no-op unless BEACON_DEBUG=1 or ~/.beacon/debug exists
 
 beacon_lib_setup_transport "$state_dir"          # resolves sessions_dir/config_path
 sessions_dir="$BEACON_SESSIONS_DIR_RESOLVED"

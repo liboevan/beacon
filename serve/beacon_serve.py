@@ -14,7 +14,7 @@ Contract
   adapters/claude/hook.ps1 write -- see docs/event-schema.md "The per-session
   sid file"). v2 records also carry "source"/"host" (see
   docs/architecture-v2.md); older v1-shaped records are passed through
-  as-is, unmodified -- the CONSUMER (widget) is responsible for defaulting
+  without filling fields -- the CONSUMER (widget) is responsible for defaulting
   missing "source"/"host", not this server.
 - Auth: bearer token. Every request must carry
   "Authorization: Bearer <token>"; anything else (missing, wrong scheme,
@@ -22,15 +22,14 @@ Contract
   timing side-channel.
 - Read-only: this process never writes or deletes anything in
   --sessions-dir. Cleanup of stale/expired session files is the PRODUCER's
-  job (the hook's own drop_minutes-equivalent bookkeeping lives on the
-  widget/consumer side today; a future producer-side GC is a separate
-  concern) -- beacon-serve only ever reads.
+  job (hook.sh's garbage collection; in local-dir mode the widget's
+  drop_minutes) -- beacon-serve only ever reads.
 - Never crashes on a bad/half-written file: each *.json file is parsed
   independently and a parse failure just skips that one file for this
   request (mirrors SessionStore.cs's per-file try/catch tolerance for the
   hook's atomic temp-file-then-rename writes).
 - Pid-liveness reaper (v2 wrap-up -- see docs/serve.md "Pid-liveness
-  reaper"): a `working` record whose owning process has died, been
+  reaper"): a record whose owning process has died, been
   suspended, or been reused by a different process is FILTERED OUT of the
   response -- never deleted. This keeps a suspended/killed session from
   pinning the widget's green lamp for up to `working_max_minutes`. Toggle:
@@ -170,19 +169,14 @@ def _pid_alive(pid: int, pid_start: str | None) -> bool:
 
 
 def _should_consider_reap(rec: dict) -> bool:
-    """Only consider reaping a record when it's plausible we can trust a
-    liveness check for it at all -- see reap_dead_sessions for the exact
-    conditions this encodes."""
-    if rec.get("state") != "working":
-        return False
+    """True when a pid check on this record means something: it carries a pid,
+    this host has /proc, and the record was produced on this host."""
     pid = rec.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool):
         return False
     if not os.path.isdir("/proc"):
-        return False  # pids are only meaningful on a host with /proc (Linux/WSL)
-    if rec.get("host") != socket.gethostname():
-        return False  # never reap a record produced on a different host
-    return True
+        return False
+    return rec.get("host") == socket.gethostname()
 
 
 def _reap_enabled() -> bool:
@@ -193,38 +187,47 @@ def _reap_enabled() -> bool:
 
 
 def reap_dead_sessions(records: list[dict]) -> list[dict]:
-    """The pid-liveness reaper (v2 wrap-up -- see docs/serve.md
-    "Pid-liveness reaper" and docs/lamp-semantics.md "State-aware
-    staleness"). FILTERS a `working` record out of the returned list when
-    its owning process is no longer alive/running on this host -- never
-    mutates or deletes anything on disk; this only changes what one request
-    gets back. Toggle: $BEACON_SERVE_REAP (default on; "0"/"false"/"off"
-    disables it, serving every record as-is).
+    """Drop every record, whatever its state, whose owning process is gone,
+    a zombie, suspended, or replaced by another process (`pid_start`), and
+    mark each verified one `"alive": true`. The widget keeps an alive session
+    in its queue however long it has been waiting; without the mark it falls
+    back to the age cutoffs.
 
-    Reap conditions -- a record is dropped only when ALL of:
-      - state == "working"
-      - it carries an integer `pid`
-      - this host has /proc (Linux/WSL)
-      - its `host` matches this server's own hostname (pids from another
-        host are never meaningful here)
-    ...AND `_pid_alive` says the pid is not alive (gone, zombie, stopped/
-    suspended, or reused by a different process per `pid_start`).
-
-    Every other record (pid-less, non-`working`, another host, or any
-    record on a non-Linux host) passes through unchanged. Any error while
-    checking one record fails OPEN -- the record is kept, never hidden, on
-    a parse hiccup."""
+    Changes only the response, never the disk. A record that cannot be checked
+    (no pid, another host, no /proc) or whose check fails passes through
+    unmarked. Toggle: $BEACON_SERVE_REAP."""
     if not _reap_enabled():
         return records
     kept: list[dict] = []
     for rec in records:
         try:
-            if _should_consider_reap(rec) and not _pid_alive(rec["pid"], rec.get("pid_start")):
-                continue  # working + dead/suspended/reused pid -- omit from this response
+            if _should_consider_reap(rec):
+                if not _pid_alive(rec["pid"], rec.get("pid_start")):
+                    continue
+                rec["alive"] = True
         except Exception:
-            pass  # fail-open: never hide a live session because of a parse hiccup
+            pass  # fail open: a parse hiccup never hides a live session
         kept.append(rec)
     return kept
+
+
+def current_name(rec: dict) -> str:
+    """The session's name in Claude Code's own registry, or "" when it has
+    none. /rename fires no hook, so the record keeps the old name until the
+    next turn; reading the registry per request shows the new one at once.
+    The one place this service knows a tool: the file is private to Claude
+    Code, so anything unexpected in it just means "no name"."""
+    if rec.get("source") != "claude" or not _should_consider_reap(rec):
+        return ""
+    root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    try:
+        with open(os.path.join(root, "sessions", f"{rec['pid']}.json"), encoding="utf-8") as f:
+            reg = json.load(f)
+        if reg.get("sessionId") != rec.get("sid") or reg.get("nameSource") == "derived":
+            return ""
+        return str(reg.get("name") or "").strip()[:80]
+    except Exception:
+        return ""
 
 
 def load_sessions(sessions_dir: str) -> list[dict]:
@@ -260,6 +263,9 @@ def load_sessions(sessions_dir: str) -> list[dict]:
             # producer's atomic rename has landed.
             continue
         if isinstance(rec, dict):
+            name = current_name(rec)
+            if name:
+                rec["name"] = name
             records.append(rec)
     return reap_dead_sessions(records)
 

@@ -22,16 +22,14 @@ process runs — this is the "flag" that selects which hook variant and which
 
 | Topology | Claude Code runs in | Hook script | Bound in | State written to |
 |----------|---------------------|-------------|----------|-------------------|
-| **WSL** | WSL (Linux) | `adapters/claude/hook.sh` (bash) | WSL's `~/.claude/settings.json` | `/mnt/c/Users/<user>/.beacon/sessions/` |
+| **WSL** | WSL (Linux) | `adapters/claude/hook.sh` (bash) | WSL's `~/.claude/settings.json` | `~/.beacon/sessions/` in WSL; `/mnt/c/Users/<user>/.beacon/sessions/` with `BEACON_TRANSPORT=windows-mount` |
 | **Native Windows** | Windows directly, no WSL | `adapters/claude/hook.ps1` (PowerShell) | Windows' `%USERPROFILE%\.claude\settings.json` | local `%USERPROFILE%\.beacon\sessions\` |
 
-Both hook variants share the exact same per-session JSON contract, the same
-8-event state machine (`UserPromptSubmit` / `Notification` / `Stop` /
-`SubagentStart` / `SubagentStop` / `PreToolUse` / `PostToolUse` /
-`SessionEnd` — the middle two are the v2 wrap-up Pass B keep-alive events,
-and `SessionEnd` is the closed-session zombie fix), and the same `who`/`task`
-logic and toast gating (see [`event-schema.en.md`](event-schema.en.md)) — they're two
-implementations of one behavior, not two different features. The widget
+Both hook variants write the same per-session JSON format and handle the same 8
+events (`UserPromptSubmit` / `Notification` / `Stop` / `SubagentStart` /
+`SubagentStop` / `PreToolUse` / `PostToolUse` / `SessionEnd`), but `hook.ps1`
+follows an earlier set of rules: no `idle` state, no jump, fewer `reason` values.
+See [`event-schema.en.md`](event-schema.en.md) "Hook variant parity". The widget
 (`windows/beacon-widget/`) doesn't know or care which topology wrote a given
 session file; it just polls the sessions directory, which is why both
 variants converge on the same directory shape.
@@ -139,7 +137,8 @@ below).
 ```
 
 `PreToolUse`/`PostToolUse` are the v2 wrap-up Pass B keep-alive bindings --
-they only re-stamp `ts`, never fire a toast (see
+they re-stamp `ts` and notice questions and answered prompts; they never fire a
+toast (see
 [`event-schema.en.md`](event-schema.en.md) "Hook events consumed").
 `SessionEnd` is the closed-session zombie fix -- it deletes that session's
 sid file so a closed session never lingers lit; also never fires a toast.
@@ -727,6 +726,25 @@ still never dropped. Prints each scenario's result JSON plus an overall
 `pass`. Verifies [`lamp-semantics.en.md`](lamp-semantics.en.md) "State-aware
 staleness".
 
+**Widget, headless, attention-queue self-test:**
+
+```powershell
+& ".\windows\beacon-widget\publish\beacon-widget.exe" --selftest-queue
+```
+
+Verifies the queue's grouping, order and jump conditions, and how `alive`
+affects expiry. Four more commands help with checking:
+
+| Command | Does |
+|---|---|
+| `--render-queue <sessions-dir> <out.png>` | draws the queue for a sessions directory to a PNG |
+| `--render-menu <out.png>` | draws the settings menu to a PNG |
+| `--render-tip <sessions-dir> <out.png>` | draws the hover tip to a PNG |
+| `--focus-pane <distro> <session> <pane>` | focuses a zellij pane, raising no window |
+
+Append `zh` to a `--render-*` command for Chinese, and `guide` to `--render-queue`
+to unfold the lamp guide.
+
 **Widget, headless, widget-size (`scale`) self-test:**
 
 ```powershell
@@ -785,20 +803,16 @@ This writes/updates `<profile>\.beacon\sessions\abc123def456.json` (state
 `working`) without ever firing a toast (`BEACON_TOAST=off` overrides
 whatever's in config for this one test run). Follow up with:
 
-- A `Notification` payload (`state` → `waiting` if the session's `main_turn`
-  is still `working` — a genuine mid-turn input/permission request, always
-  red regardless of whether a subagent is active; otherwise, once
-  `main_turn` has `ended`, `state` → `waiting` unless a subagent is still
-  active, in which case `state` stays `working` — or unless the session is
-  already `bg_done`, in which case `state` is left completely unchanged, so
-  a background-completion signal survives an idle notification).
-- A `Stop` payload with a `"last_assistant_message"` field (`state` →
-  `waiting` if no subagent is active, else stays `working`; `msg`
-  populated).
-- A `SubagentStart` payload with an `"agent_id"` field (`state` →
-  `working`), then a matching `SubagentStop` payload with the same
-  `agent_id` (`state` → `bg_done` if the main turn already ended and that
-  was the last active subagent, else `working`).
+- A `Notification` payload with `"notification_type":"permission_prompt"` (`state`
+  → `waiting`, `reason` → `permission`). An `idle_prompt` leaves `bg_done`, `idle`
+  and a `waiting` that has a `reason` unchanged.
+- A `Stop` payload with `"last_assistant_message"` (`state` → `waiting` /
+  `phase_done`; `msg` populated). A last line of `⏳ …` gives `working` /
+  `pending`, one ending in `🦀` gives `idle`, and a `"background_tasks"` list with
+  a `running` entry gives `working` / `background`.
+- During a turn, a `SubagentStart` with an `"agent_id"`, then a `Stop`, then a
+  `SubagentStop` with the same `agent_id` (`state` is `working`, `working`,
+  `bg_done`). A `SubagentStop` with no `SubagentStart` before it changes nothing.
 - A `PreToolUse` (or `PostToolUse`) payload -- the v2 wrap-up Pass B
   keep-alive, e.g.:
   ```bash
@@ -819,8 +833,8 @@ whatever's in config for this one test run). Follow up with:
 
 ...to see the read-merge-write preserve `task` across all events, and the
 full transition table in [`lamp-semantics.en.md`](lamp-semantics.en.md)
-play out. Check `${TMPDIR:-/tmp}/claude-beacon/debug.log` for a raw log of
-every payload the hook received, and `${TMPDIR:-/tmp}/claude-beacon/ps.log`
+play out. With `BEACON_DEBUG=1` set, `${TMPDIR:-/tmp}/claude-beacon/debug.log`
+logs every raw payload the hook received (off by default). Check `${TMPDIR:-/tmp}/claude-beacon/ps.log`
 for toast subprocess output when a toast *does* fire.
 
 **Native-Windows hook, dry run** (same idea, no WSL involved):
@@ -833,8 +847,9 @@ for toast subprocess output when a toast *does* fire.
 (Run with `$env:BEACON_TOAST = "off"` set first to suppress toasts for a test
 run.) Writes/updates `%USERPROFILE%\.beacon\sessions\abc123def456.json`.
 Follow up with `Notification`/`Stop`/`SubagentStart`/`SubagentStop` payloads
-(same shapes as the bash example above) to see the identical
-`working`/`waiting`/`bg_done` transition table play out. Check
+(same shapes as the bash example above). `hook.ps1` follows earlier rules, so some
+results differ; see [`event-schema.en.md`](event-schema.en.md) "Hook variant
+parity". Check
 `%TEMP%\claude-beacon\debug.log` for the raw per-payload log.
 
 **Installer dry runs (without touching your real settings.json):** both
@@ -855,6 +870,7 @@ beacon/
 ├── build-widget.sh              one-command Docker build -> windows/beacon-widget/publish/beacon-widget.exe
 ├── docs/
 │   ├── lamp-semantics.md / .en.md   canonical spec: the 3 lamps, per-session state machine, widget rendering/effects, worked examples
+│   ├── attention-queue.md / .en.md  attention queue and jump: groups, supported environments, troubleshooting
 │   ├── config.md / .en.md           config key reference (incl. v2 Phase 1's sources key)
 │   ├── install.md / .en.md          this doc: topologies, prerequisites, install/uninstall, widget build, manual testing, repo layout
 │   ├── event-schema.md / .en.md     canonical per-session JSON contract + the hook events that populate it (incl. v2 Phase 1's source/host fields)
@@ -865,10 +881,11 @@ beacon/
 │   ├── _lib/                     shared, tool-agnostic core
 │   │   ├── beacon-adapter.sh    bash shared library (win-profile resolution, sessions_dir/config_path resolution, calling the shared engine, firing toasts)
 │   │   ├── beacon-adapter.ps1   PowerShell shared library (function Invoke-BeaconAdapterEvent)
-│   │   └── beacon_adapter_engine.py   the state-machine engine -- sid-file atomic read-merge-write, the working/waiting/bg_done state machine; only understands the normalized envelope, knows nothing about any specific tool
+│   │   ├── beacon_adapter_engine.py   the state-machine engine -- sid-file atomic read-merge-write, the working/waiting/bg_done/idle state machine; only understands the normalized envelope, knows nothing about any specific tool
+│   │   └── focus-pane.sh           focuses a given zellij pane, called by the widget to jump
 │   ├── claude/                   the Claude Code adapter
 │   │   ├── hook.sh              WSL side -- translates Claude Code's 8 events into the envelope, the ONLY place Claude-specific quirks live (the `<task-notification>` ignore rule, etc.)
-│   │   ├── hook.ps1             native-Windows side -- full parity with hook.sh
+│   │   ├── hook.ps1             native-Windows side -- same 8 events, earlier rules (see docs/event-schema.md)
 │   │   ├── install.sh           WSL-side settings.json binding (production mode driven by install-adapter.sh; --dev binds straight to the repo path, NOT auto-run)
 │   │   ├── uninstall.sh         reverses it
 │   │   └── README.md            Claude's event->op mapping + quirks
@@ -901,6 +918,13 @@ beacon/
     │   ├── BorderHealthState.cs   v2 wrap-up Pass C (implemented): the housing border's aggregate reachability channel, orthogonal to the 3 lamps -- per-source (or, in local-dir mode, the single implicit local source) debounced health tracking, reduced to Healthy/Degraded/Blackout; feeds both MainWindow.ApplyBorderHealth (the border pulse) and the idle-heartbeat gate; headlessly unit-testable (see --selftest-border-health)
     │   ├── SessionStore.cs        reads/parses session files, drop_minutes cleanup (state-aware since v2 wrap-up Pass B -- a working session uses working_max_minutes instead, see Staleness.cs); v2 Phase 1 adds FilterFresh() (same freshness filter, no deletion, reused by the HTTP sources path); v2 wrap-up Pass C adds an `out bool ok` overload of Load() (the local-dir mode's border-health signal)
     │   ├── Staleness.cs           v2 wrap-up Pass B addition: the sole cutoff decision for "working" sessions (working_max_minutes, not stale_minutes/drop_minutes), shared by SessionStore.Load/FilterFresh and LampReducer.Reduce so all three can never disagree (see docs/lamp-semantics.md "State-aware staleness")
+    │   ├── AttentionQueue.cs      session list -> queue rows (groups, order, text; pure, see --selftest-queue)
+    │   ├── QueueWindow.cs         the queue window (see docs/attention-queue.md)
+    │   ├── PaneJumper.cs          raises the terminal and focuses the zellij pane when a row is clicked
+    │   ├── MenuTheme.cs           dark, rounded style of the right-click menu
+    │   ├── StripTip.cs            the strip's hover tip
+    │   ├── LampGuide.cs           the lamp guide at the foot of the queue window
+    │   ├── Loc.cs                 Chinese UI text and language selection
     │   ├── HttpSourcePoller.cs    v2 Phase 1 (implemented): polls the config's sources list (GET {url}/sessions, bearer token), merges by host+sid; per-source degrade -- see docs/architecture-v2.md
     │   ├── BeaconConfig.cs        config.json loader (comment/trailing-comma tolerant) with defaults + mode/working_effect/background_opacity/border/off_style/window position/sources (v2 Phase 1)/green-pulse/entry-pulse/red-escalate-minutes/idle-heartbeat (v2 polish) + ConfigTemplateJson (the one canonical copy of the commented template, also shipped as beacon.config.example.json) + EnsureConfigFileExists() (first-run template write) + SaveMode()/SaveWindowPosition() writers + Darken() (off_style="tinted" color math) + Brighten() (red_escalate_minutes color math, v2 polish)
     │   ├── SessionRecord.cs       the per-session JSON shape (see docs/event-schema.md "The contract"; v2 Phase 1 adds source/host fields + ApplyDefaults() back-filling)
@@ -959,4 +983,3 @@ beacon/
   `PerMonitorV2` explicitly (wired via `ApplicationManifest` in the csproj),
   so the widget always renders crisply and lays out correctly regardless of
   display scale.
-</content>

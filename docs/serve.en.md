@@ -8,9 +8,8 @@
 > read-only HTTP, for the widget's multi-`sources` consumer (see
 > [`architecture-v2.en.md`](architecture-v2.en.md) "beacon-serve" for the
 > design background, [`config.en.md`](config.en.md) "sources" for the
-> widget-side config). This 2026-07 wrap-up round did not change
-> `beacon_serve.py` itself — it changed the install side (see "Binding"
-> below, [`install.en.md`](install.en.md) "Producer install").
+> widget-side config). For the install side, see "Binding"
+> below and [`install.en.md`](install.en.md) "Producer install".
 >
 > See "Binding" below — the INSTALLED service (`install/install-serve.sh`'s
 > systemd unit) binds `0.0.0.0` by default (not loopback-only), so it's
@@ -36,7 +35,8 @@ GET /sessions
 ```
 
 Returns 200 + a JSON array, one entry per currently-parseable `*.json` file
-in the sessions directory (passed through as-is — no field-filling; missing
+in the sessions directory (records of dead processes are left out and verified ones gain `alive`, see
+"Pid-liveness reaper"; otherwise passed through as-is — no field-filling; missing
 `source`/`host` etc. are the CONSUMER's job to default/derive, see
 [`architecture-v2.en.md`](architecture-v2.en.md) "v1 → v2 compatibility").
 Any file that fails to parse (half-written, corrupt) is silently skipped for
@@ -74,20 +74,19 @@ particular install loopback-only). See "Producer install" in
 interface this host has, not one you've chosen — there is no IP allowlist.
 The bearer token (below) is the sole access-control boundary at that point.
 This is an acceptable trade because (a) every request still requires the
-token, compared in constant time, and (b) the data served is low-sensitivity
-(per-session `working`/`waiting`/`bg_done` status, a task label, and a cwd —
-no credentials, no code, no message content beyond a short last-assistant
-snippet). Reachability itself — whether a remote widget can actually route
+token, compared in constant time, and (b) the data served is limited: state, a task
+label, a cwd, the session name, the pane, and two short texts, a snippet of the
+last reply (~110 chars) and what the session waits for (`ask`, ~200 chars). Those
+two may quote a command or the conversation. Reachability itself — whether a remote widget can actually route
 to this host's address at all — is your own network setup (Tailscale, VPN,
 LAN), entirely out of scope for `beacon-serve` and its installer.
 
 ## Read-only
 
-This process **never** writes to or deletes anything in the sessions
-directory. Session-file cleanup (the `drop_minutes`-equivalent lifecycle
-management) stays the producer's responsibility — today that responsibility
-actually lives in the widget's `SessionStore.Load(..., deleteExpired: true)`
-(the local-dir consumer path); `beacon-serve` plays no part in it.
+This process **never** writes to or deletes anything in the sessions directory.
+Cleanup happens elsewhere: `hook.sh`'s garbage collection (see
+[`event-schema.en.md`](event-schema.en.md) "Internal hook bookkeeping") and, in
+local-dir mode, the widget's `SessionStore.Load(..., deleteExpired: true)`.
 
 ## Pid-liveness reaper
 
@@ -102,11 +101,10 @@ pinning the widget's green lamp for up to 12h even though nothing is
 actually running.
 
 **The fix**: `load_sessions()` applies a liveness filter before returning
-records to the handler. A `working` record is **omitted from the `/sessions`
+records to the handler. A record, whatever its state, is **omitted from the `/sessions`
 response** (never deleted from disk — the read-only contract above is
 unchanged) when ALL of:
 
-- `state == "working"`
 - the record carries an integer `pid`
 - this host has `/proc` (Linux/WSL — pids are meaningless without it)
 - the record's `host` matches this server's own `socket.gethostname()` (pids
@@ -118,7 +116,16 @@ unchanged) when ALL of:
 `pid_start` on the record doesn't match the pid's current starttime (the pid
 was reused by an unrelated process since the record was written).
 
-Every other record — pid-less, non-`working`, from another host, or served
+A record that passes gets `"alive": true` (in the response only, never on disk).
+The widget then keeps the session in its queue, and keeps a red lamp that waits
+for a specific answer from expiring.
+
+For a Claude Code session on this host, `name` is also replaced with the current one
+in `~/.claude/sessions/<pid>.json` (again only in the response; kept as is when that
+cannot be read), see `name` in [`event-schema.en.md`](event-schema.en.md). It is the
+one place where this service knows a tool.
+
+Every other record — pid-less, from another host, or served
 on a non-Linux host — passes through completely unchanged. Any error while
 checking one record **fails open**: the record is kept rather than hidden,
 so a parse hiccup can never make a genuinely live/red/waiting session
@@ -155,7 +162,7 @@ The commands above run **straight out of this git repo** — fine for manual
 verification, but don't launch `beacon-serve` directly from the repo if you
 intend to keep it running long-term: source == runtime means a
 `git pull`/`checkout`/worktree switch changes files out from under a
-running service. See [`install.md`](install.md) "Producer install" for
+running service. See [`install.en.md`](install.en.md) "Producer install" for
 `install/install-serve.sh`, which copies `beacon_serve.py` into a stable
 `$BEACON_HOME/bin/` install directory, generates a token
 (`$BEACON_HOME/token`), and writes a systemd user unit (`ExecStart` runs the
@@ -172,7 +179,7 @@ outside the installer, gated on Evan's explicit approval.
 | `--port` | `BEACON_SERVE_PORT` | `7691` | bind port |
 | `--token` | `BEACON_SERVE_TOKEN` | *(unset)* | bearer token, highest precedence |
 | `--token-file` | `BEACON_SERVE_TOKEN_FILE` | `~/.beacon/token` | read the bearer token from a file — the **single source of truth**; overridden by `--token`/`$BEACON_SERVE_TOKEN` if set. If neither is available, a random ephemeral token is generated and printed once at startup |
-| `--no-reap` | `BEACON_SERVE_REAP` (`0`/`false`/`off`) | reaper on | disables the pid-liveness reaper for this run — serves every record exactly as read off disk, including a `working` record whose owning process has died/been suspended. See "Pid-liveness reaper" above |
+| `--no-reap` | `BEACON_SERVE_REAP` (`0`/`false`/`off`) | reaper on | disables the pid-liveness reaper for this run — serves every record exactly as read off disk, including one whose owning process has died/been suspended, and adds no `alive`. See "Pid-liveness reaper" above |
 
 CLI flags win over environment variables; `--token`/`$BEACON_SERVE_TOKEN` wins over `--token-file`.
 

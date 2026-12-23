@@ -81,7 +81,7 @@ public static class SessionStore
             // record uses cfg.WorkingMaxMinutes instead of drop_minutes, so
             // a long real task's file is never prematurely deleted out from
             // under it.
-            if (Staleness.IsPastCutoff(rec, ageMin, cfg.DropMinutes, cfg))
+            if (Staleness.IsDropped(rec, ageMin, cfg))
             {
                 if (deleteExpired)
                 {
@@ -111,7 +111,7 @@ public static class SessionStore
             var ageMin = Math.Max(0, nowSec - rec.Ts) / 60.0;
             // State-aware (see Staleness.cs): "working" uses
             // cfg.WorkingMaxMinutes instead of drop_minutes.
-            if (Staleness.IsPastCutoff(rec, ageMin, cfg.DropMinutes, cfg)) continue;
+            if (Staleness.IsDropped(rec, ageMin, cfg)) continue;
             result.Add(rec);
         }
         return result;

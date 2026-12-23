@@ -47,6 +47,11 @@ public sealed class MainWindow : Window
     private readonly Debouncer<LampEffect> _amberDeb;
     private readonly Debouncer<LampEffect> _greenDeb;
     private string _contextLabel = "";
+    private SessionRecord? _pick;
+    private readonly StripTip _tip = new();
+
+    // Plain text, for the tray icon's system tooltip.
+    private string TrayText => string.IsNullOrEmpty(_contextLabel) ? Loc.T("Beacon — idle") : _contextLabel;
 
     private readonly ContextMenu _menu;
     private (MenuItem Item, string Mode)[] _modeItems = Array.Empty<(MenuItem, string)>();
@@ -142,6 +147,7 @@ public sealed class MainWindow : Window
         // already present.
         BeaconConfig.EnsureConfigFileExists();
         _cfg = BeaconConfig.Load();
+        Loc.Set(_cfg.Language);
         try { Directory.CreateDirectory(BeaconConfig.SessionsDir); } catch { /* best-effort */ }
 
         Title = "Beacon";
@@ -189,20 +195,23 @@ public sealed class MainWindow : Window
         // scale 1.0 the two are equivalent by construction (see ApplyScale).
         ApplyScale();
 
-        // Draggable: left-click anywhere on the strip moves the window.
+        // Draggable: press and drag anywhere on the strip to move the window.
         // DragMove() blocks until the drag ends (mouse-up), so persisting
         // the position right after it returns is exactly "on drag-end" --
         // not on every intermediate mouse-move tick.
         MouseLeftButtonDown += (_, _) =>
         {
+            // A press that did not move the window is a click: open the queue.
+            var (x, y) = (Left, Top);
             try { DragMove(); } catch { /* best-effort */ }
-            SavePosition();
+            if (Left == x && Top == y) ToggleQueue(null);
+            else SavePosition();
         };
 
         // One-line context ("who — task") shown as a hover tooltip instead
         // of an inline label -- reveals on hover, never permanently widens
         // the window.
-        ToolTip = "Beacon — idle";
+        ToolTip = _tip.Tip;
 
         _menu = BuildSettingsMenu();
         ContextMenu = _menu;
@@ -654,10 +663,26 @@ public sealed class MainWindow : Window
     private ContextMenu BuildSettingsMenu()
     {
         var menu = new ContextMenu();
+        MenuTheme.Apply(menu);
+        FillSettingsMenu(menu);
+        return menu;
+    }
 
-        var floatingItem = new MenuItem { Header = "Floating", IsCheckable = true };
-        var trayItem = new MenuItem { Header = "Tray", IsCheckable = true };
-        var bothItem = new MenuItem { Header = "Both", IsCheckable = true };
+    // Also refills the same ContextMenu (the tray icon shares the instance)
+    // after a language change.
+    private void FillSettingsMenu(ContextMenu menu)
+    {
+        menu.Items.Clear();
+        _scaleCustomItem = null;
+
+        var guideItem = new MenuItem { Header = Loc.T("Lamp guide") };
+        // Queued, so the closing menu cannot take focus from the window and
+        // dismiss it again.
+        guideItem.Click += (_, _) => Dispatcher.BeginInvoke(ShowGuide, DispatcherPriority.ApplicationIdle);
+
+        var floatingItem = new MenuItem { Header = Loc.T("Floating"), IsCheckable = true };
+        var trayItem = new MenuItem { Header = Loc.T("Tray"), IsCheckable = true };
+        var bothItem = new MenuItem { Header = Loc.T("Both"), IsCheckable = true };
         _modeItems = new[] { (floatingItem, "floating"), (trayItem, "tray"), (bothItem, "both") };
         foreach (var (item, mode) in _modeItems)
         {
@@ -665,7 +690,7 @@ public sealed class MainWindow : Window
         }
         RefreshModeChecks();
 
-        var modeMenu = new MenuItem { Header = "Mode" };
+        var modeMenu = new MenuItem { Header = Loc.T("Mode") };
         modeMenu.Items.Add(floatingItem);
         modeMenu.Items.Add(trayItem);
         modeMenu.Items.Add(bothItem);
@@ -675,8 +700,8 @@ public sealed class MainWindow : Window
         // enabled/disabled based on the current Mode, so it's one less bit
         // of state to keep in sync -- picking a style ahead of switching
         // into tray/both just works.
-        var combinedItem = new MenuItem { Header = "Combined", IsCheckable = true };
-        var separateItem = new MenuItem { Header = "Separate", IsCheckable = true };
+        var combinedItem = new MenuItem { Header = Loc.T("Combined"), IsCheckable = true };
+        var separateItem = new MenuItem { Header = Loc.T("Separate"), IsCheckable = true };
         _trayStyleItems = new[] { (combinedItem, "combined"), (separateItem, "separate") };
         foreach (var (item, style) in _trayStyleItems)
         {
@@ -684,7 +709,7 @@ public sealed class MainWindow : Window
         }
         RefreshTrayStyleChecks();
 
-        var trayStyleMenu = new MenuItem { Header = "Tray Style" };
+        var trayStyleMenu = new MenuItem { Header = Loc.T("Tray Style") };
         trayStyleMenu.Items.Add(combinedItem);
         trayStyleMenu.Items.Add(separateItem);
 
@@ -694,7 +719,7 @@ public sealed class MainWindow : Window
         // accepts anything in BeaconConfig.MinScale..MaxScale (a non-preset
         // value shows up as ONE EXTRA checked entry appended below the presets
         // -- see RefreshScaleChecks).
-        _scaleMenu = new MenuItem { Header = "Size" };
+        _scaleMenu = new MenuItem { Header = Loc.T("Size") };
         _scaleItems = ScalePresets
             .Select(preset => (Item: new MenuItem { Header = FormatScaleLabel(preset), IsCheckable = true }, Scale: preset))
             .ToArray();
@@ -709,16 +734,25 @@ public sealed class MainWindow : Window
         // "挂件:多源消费者"): built here once, then rebuilt in place (same
         // MenuItem instance, Items cleared/repopulated) whenever the source
         // list itself changes -- see RefreshSourcesMenu().
-        _sourcesMenu = new MenuItem { Header = "Sources" };
+        _sourcesMenu = new MenuItem { Header = Loc.T("Sources") };
         RefreshSourcesMenu();
 
-        var openConfigItem = new MenuItem { Header = "Open config…" };
+        var languageMenu = new MenuItem { Header = Loc.T("Language · 语言") };
+        foreach (var (code, label) in new[] { ("auto", Loc.T("Follow Windows")), ("zh", "中文"), ("en", "English") })
+        {
+            var current = _cfg.Language is "zh" or "en" ? _cfg.Language : "auto";
+            var item = new MenuItem { Header = label, IsCheckable = true, IsChecked = code == current };
+            item.Click += (_, _) => SetLanguage(code);
+            languageMenu.Items.Add(item);
+        }
+
+        var openConfigItem = new MenuItem { Header = Loc.T("Open config…") };
         openConfigItem.Click += (_, _) => OpenConfig();
 
-        var reloadConfigItem = new MenuItem { Header = "Reload config" };
+        var reloadConfigItem = new MenuItem { Header = Loc.T("Reload config") };
         reloadConfigItem.Click += (_, _) => ReloadConfig();
 
-        var quitItem = new MenuItem { Header = "Quit" };
+        var quitItem = new MenuItem { Header = Loc.T("Quit") };
         quitItem.Click += (_, _) =>
         {
             // Explicitly tear down the tray icon(s) first -- Shell_NotifyIcon
@@ -731,15 +765,27 @@ public sealed class MainWindow : Window
             Application.Current.Shutdown();
         };
 
+        menu.Items.Add(guideItem);
+        menu.Items.Add(new Separator());
         menu.Items.Add(modeMenu);
         menu.Items.Add(trayStyleMenu);
         menu.Items.Add(_scaleMenu);
         menu.Items.Add(_sourcesMenu);
+        menu.Items.Add(languageMenu);
         menu.Items.Add(openConfigItem);
         menu.Items.Add(reloadConfigItem);
         menu.Items.Add(new Separator());
         menu.Items.Add(quitItem);
-        return menu;
+    }
+
+    private void SetLanguage(string language)
+    {
+        _cfg.Language = language;
+        BeaconConfig.SaveLanguage(language);
+        Loc.Set(language);
+        // Queued: the clicked item is still inside the menu being refilled.
+        Dispatcher.BeginInvoke(() => FillSettingsMenu(_menu), DispatcherPriority.ApplicationIdle);
+        Render();
     }
 
     // Restores a shared settings ContextMenu's placement to the floating
@@ -818,7 +864,7 @@ public sealed class MainWindow : Window
     // matching how the value is written in config.json.
     private static string FormatScaleLabel(double scale) =>
         scale == 1.0
-            ? "1x (default)"
+            ? "1x " + Loc.T("(default)")
             : $"{scale.ToString("0.##", CultureInfo.InvariantCulture)}x";
 
     // Checks whichever preset matches the active scale -- and, when none does
@@ -867,7 +913,7 @@ public sealed class MainWindow : Window
             _scaleCustomItem.Click += (_, _) => RefreshScaleChecks();
             _scaleMenu.Items.Add(_scaleCustomItem);
         }
-        _scaleCustomItem.Header = $"{FormatScaleLabel(active)} (custom)";
+        _scaleCustomItem.Header = $"{FormatScaleLabel(active)} {Loc.T("(custom)")}";
         _scaleCustomItem.IsChecked = true;
     }
 
@@ -904,7 +950,7 @@ public sealed class MainWindow : Window
 
         if (_cfg.Sources.Count == 0)
         {
-            _sourcesMenu.Items.Add(new MenuItem { Header = "No sources configured", IsEnabled = false });
+            _sourcesMenu.Items.Add(new MenuItem { Header = Loc.T("No sources configured"), IsEnabled = false });
             return;
         }
 
@@ -943,7 +989,7 @@ public sealed class MainWindow : Window
             if (src is null) continue;
 
             var glyph = !snap.Enabled ? "" : snap.CommittedDown ? "✗ " : snap.TimingOut ? "⏱ " : "✓ ";
-            var ageSuffix = snap.LastSuccess.HasValue ? $" ({FormatAge(now - snap.LastSuccess.Value)} ago)" : "";
+            var ageSuffix = snap.LastSuccess.HasValue ? $" ({FormatAge(now - snap.LastSuccess.Value)}{(Loc.Chinese ? "" : " ")}{Loc.T("ago")})" : "";
             item.Header = $"{glyph}{SourceLabel(src)}{ageSuffix}";
         }
     }
@@ -956,15 +1002,15 @@ public sealed class MainWindow : Window
     private static string FormatAge(TimeSpan age)
     {
         if (age < TimeSpan.Zero) age = TimeSpan.Zero;
-        if (age.TotalMinutes < 1) return $"{(int)age.TotalSeconds}s";
-        if (age.TotalHours < 1) return $"{(int)age.TotalMinutes}m";
-        return $"{(int)age.TotalHours}h";
+        if (age.TotalMinutes < 1) return $"{(int)age.TotalSeconds}{Loc.T("s")}";
+        if (age.TotalHours < 1) return $"{(int)age.TotalMinutes}{Loc.T("m")}";
+        return $"{(int)age.TotalHours}{Loc.T("h")}";
     }
 
     private static string SourceLabel(SourceConfig src)
     {
         if (!string.IsNullOrWhiteSpace(src.Name)) return src.Name;
-        return string.IsNullOrWhiteSpace(src.Url) ? "(unnamed source)" : src.Url;
+        return string.IsNullOrWhiteSpace(src.Url) ? Loc.T("(unnamed source)") : src.Url;
     }
 
     private void ToggleSource(SourceConfig src, MenuItem item)
@@ -994,6 +1040,7 @@ public sealed class MainWindow : Window
     private void ReloadConfig()
     {
         _cfg = BeaconConfig.Load();
+        Loc.Set(_cfg.Language);
 
         var hold = TimeSpan.FromMilliseconds(Math.Max(0, _cfg.DebounceMs));
         _redDeb.Hold = hold;
@@ -1007,10 +1054,8 @@ public sealed class MainWindow : Window
         // Picks up a hand-edited "scale" on reload (and re-clamps the window
         // onto the work area if it grew) -- see ApplyScale.
         ApplyScale();
-        RefreshModeChecks();
-        RefreshTrayStyleChecks();
-        RefreshScaleChecks();
-        RefreshSourcesMenu();
+        // Checks, sources and language all come from _cfg; queued as in SetLanguage.
+        Dispatcher.BeginInvoke(() => FillSettingsMenu(_menu), DispatcherPriority.ApplicationIdle);
         ApplyMode();
         _ = PollAsync(); // fire-and-forget: PollAsync never throws (see its own contract)
     }
@@ -1038,8 +1083,8 @@ public sealed class MainWindow : Window
 
         if (showTray)
         {
-            _tray ??= new TrayIcon(this, _menu);
-            _tray.UpdateState(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed, _blinkPhaseOn, _cfg, ToolTip as string ?? "Beacon");
+            _tray ??= new TrayIcon(this, _menu, p => ToggleQueue(p));
+            _tray.UpdateState(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed, _blinkPhaseOn, _cfg, TrayText);
             _tray.Show();
         }
         else
@@ -1113,7 +1158,9 @@ public sealed class MainWindow : Window
             _anyHealthySource = borderResult.AnyHealthySource;
             if (multiSource) UpdateSourcesMenuHealth(borderResult.Sources);
 
-            var result = LampReducer.Reduce(sessions, now, _cfg, tagHostSource: multiSource);
+            var result = LampReducer.Reduce(sessions, now, _cfg,
+                // The prefix only helps when some session is elsewhere.
+                tagHostSource: multiSource && sessions.Any(s => !string.Equals(s.Host, Environment.MachineName, StringComparison.OrdinalIgnoreCase)));
 
             // Snapshot the COMMITTED (rendered) lamp state from before this
             // poll's debounce update -- LampEffectsState needs both sides of
@@ -1135,6 +1182,9 @@ public sealed class MainWindow : Window
             // mismatch during a brief debounce hold is momentary and self-heals
             // within debounce_ms.
             _contextLabel = result.ContextLabel;
+            _pick = result.Pick;
+            _sessions = sessions;
+            if (_queue?.IsVisible == true) RefreshQueue();
 
             Render();
         }
@@ -1143,6 +1193,48 @@ public sealed class MainWindow : Window
             _polling = false;
         }
     }
+
+    private QueueWindow? _queue;
+    private List<SessionRecord> _sessions = new();
+
+    // anchor: a screen point in DIPs (the tray click), or null for the strip.
+    internal void ToggleQueue(Point? anchor)
+    {
+        if (_queue?.IsVisible == true) { _queue.Dismiss(); return; }
+        if (_queue is not null && (DateTime.UtcNow - _queue.HiddenAt).TotalMilliseconds < 400) return;
+        OpenQueue(anchor, guide: false);
+    }
+
+    // The menu's "Lamp guide": the same window with the guide unfolded. With
+    // no strip on screen it opens at the cursor.
+    private void ShowGuide() => OpenQueue(IsVisible ? null : TrayIcon.CursorInDips(this), guide: true);
+
+    private void OpenQueue(Point? anchor, bool guide)
+    {
+        try
+        {
+            _queue ??= new QueueWindow(rec =>
+            {
+                _ = PaneJumper.JumpAsync(rec); // never throws
+                _queue?.Dismiss();
+            });
+            RefreshQueue();
+            _queue.SetGuide(guide, _cfg);
+            var wa = SystemParameters.WorkArea;
+            var x = anchor?.X ?? Left;
+            var y = anchor?.Y ?? Top + Height + 6;
+            _queue.OpensUpward = y + _queue.Height > wa.Bottom;
+            if (_queue.OpensUpward) y = (anchor?.Y ?? Top) - _queue.Height - 6;
+            _queue.Left = Math.Max(wa.Left, Math.Min(x, wa.Right - _queue.Width));
+            _queue.Top = Math.Max(wa.Top, y);
+            _queue.Show();
+            _queue.Activate();
+        }
+        catch { /* never crash the widget over the queue */ }
+    }
+
+    private void RefreshQueue() =>
+        _queue?.SetRows(AttentionQueue.Build(_sessions, DateTimeOffset.UtcNow, Environment.MachineName), _cfg);
 
     private void Render()
     {
@@ -1153,10 +1245,9 @@ public sealed class MainWindow : Window
         ApplyIdleHeartbeat();
         ApplyBorderHealth(_borderTreatment);
 
-        var tooltip = string.IsNullOrEmpty(_contextLabel) ? "Beacon — idle" : _contextLabel;
-        ToolTip = tooltip;
+        _tip.Update(_pick, _sessions.Count);
 
-        _tray?.UpdateState(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed, _blinkPhaseOn, _cfg, tooltip, _redEscalated);
+        _tray?.UpdateState(_redDeb.Committed, _amberDeb.Committed, _greenDeb.Committed, _blinkPhaseOn, _cfg, TrayText, _redEscalated);
     }
 
     // Governs the green ("working") lamp's solid|pulse rendering -- see

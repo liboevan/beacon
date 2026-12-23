@@ -74,6 +74,40 @@ public static class Program
             return RunBorderHealthSelfTest();
         }
 
+        if (args.Length > 0 && string.Equals(args[0], "--selftest-queue", StringComparison.OrdinalIgnoreCase))
+        {
+            return RunQueueSelfTest();
+        }
+
+        // Verification helpers: draw the queue for a sessions directory to a
+        // PNG, or focus one session's pane without raising any window.
+        if (args.Length > 2 && string.Equals(args[0], "--render-queue", StringComparison.OrdinalIgnoreCase))
+        {
+            Loc.Set(args.Contains("zh") ? "zh" : "en");
+            return RunRenderQueue(args[1], args[2], args.Contains("guide"));
+        }
+        if (args.Length > 1 && string.Equals(args[0], "--render-menu", StringComparison.OrdinalIgnoreCase))
+        {
+            Loc.Set(args.Contains("zh") ? "zh" : "en");
+            return RunRenderMenu(args[1]);
+        }
+        if (args.Length > 2 && string.Equals(args[0], "--render-tip", StringComparison.OrdinalIgnoreCase))
+        {
+            Loc.Set(args.Contains("zh") ? "zh" : "en");
+            var now = DateTimeOffset.UtcNow;
+            var found = SessionStore.Load(args[1], now, new BeaconConfig(), deleteExpired: false);
+            var tip = new StripTip();
+            tip.Update(LampReducer.Reduce(found, now, new BeaconConfig()).Pick, found.Count);
+            tip.Tip.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            SavePng(tip.Tip, tip.Tip.DesiredSize, args[2]);
+            return 0;
+        }
+        if (args.Length > 3 && string.Equals(args[0], "--focus-pane", StringComparison.OrdinalIgnoreCase))
+        {
+            var target = new SessionRecord { Host = Environment.MachineName, Distro = args[1], ZellijSession = args[2], ZellijPane = args[3] };
+            return PaneJumper.FocusPaneAsync(target).GetAwaiter().GetResult() ? 0 : 1;
+        }
+
         if (args.Length > 0 && string.Equals(args[0], "--selftest-install", StringComparison.OrdinalIgnoreCase))
         {
             return RunInstallSelfTest(args);
@@ -671,6 +705,100 @@ public static class Program
 
         Console.WriteLine(JsonSerializer.Serialize(new { results, pass }));
         return pass ? 0 : 1;
+    }
+
+    private static int RunQueueSelfTest()
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(2_000_000);
+        var n = now.ToUnixTimeSeconds();
+        var cfg = new BeaconConfig();
+        SessionRecord R(string sid, string state, string reason, long ageMin, bool alive = true) => new()
+        {
+            Sid = sid, State = state, Reason = reason, Ts = n - ageMin * 60, Since = n - ageMin * 60, Alive = alive,
+            Host = "PC", Distro = "Ubuntu", ZellijSession = "ela", ZellijPane = "7",
+        };
+        var all = new List<SessionRecord>
+        {
+            R("run", "working", "", 1), R("out", "idle", "out", 2), R("done", "waiting", "phase_done", 60),
+            R("new", "waiting", "permission", 1), R("old", "waiting", "decision", 300), R("gone", "waiting", "decision", 300, alive: false),
+        };
+        var fresh = SessionStore.FilterFresh(all, now, cfg);
+        var checks = new Dictionary<string, bool>
+        {
+            ["order; unverified old record dropped"] = string.Join(",", AttentionQueue.Build(fresh, now, "pc").Select(r => r.Rec.Sid)) == "old,new,done,run,out",
+            ["old alive decision still blinks"] = LampReducer.Reduce(new[] { all[4] }, now, cfg).Red == LampEffect.Blink,
+            ["old finished turn goes quiet"] = LampReducer.Reduce(new[] { all[2] }, now, cfg).Red == LampEffect.Off,
+            ["fresh finished turn is solid"] = LampReducer.Reduce(new[] { R("x", "waiting", "phase_done", 1) }, now, cfg).Red == LampEffect.Solid,
+            ["closed session lights nothing"] = LampReducer.Reduce(new[] { all[1] }, now, cfg) is { Red: LampEffect.Off, Amber: LampEffect.Off, Green: LampEffect.Off },
+            ["jump allowed here"] = PaneJumper.CanJump(all[0], "pc"),
+            ["jump refused for another host"] = !PaneJumper.CanJump(all[0], "other"),
+        };
+        foreach (var bad in new[] { "a b", "a;id", "$(id)", "-x", "a\n", "" })
+        {
+            var r = R("bad", "working", "", 1);
+            r.ZellijSession = bad;
+            checks[$"jump refused for session {JsonSerializer.Serialize(bad)}"] = !PaneJumper.CanJump(r, "PC");
+        }
+        Loc.Set("zh");
+        checks["Chinese row text; the session's own words untouched"] =
+            AttentionQueue.Build(new[] { new SessionRecord { State = "waiting", Reason = "permission", Ask = "Claude needs your permission to use Bash", Ts = n - 300 } }, now, "pc")[0]
+                is { Detail: "等待批准：Bash", Age: "5 分钟" };
+        Loc.Set("en");
+        checks["English row text"] = AttentionQueue.Build(new[] { all[0] }, now, "pc")[0].Age == "1m";
+        var pass = checks.Values.All(v => v);
+        Console.WriteLine(JsonSerializer.Serialize(new { checks, pass }));
+        return pass ? 0 : 1;
+    }
+
+    private static int RunRenderQueue(string dir, string png, bool guide)
+    {
+        var cfg = new BeaconConfig();
+        var now = DateTimeOffset.UtcNow;
+        var sessions = SessionStore.Load(dir, now, cfg, deleteExpired: false);
+        var w = new QueueWindow(_ => { });
+        w.SetRows(AttentionQueue.Build(sessions, now, Environment.MachineName), cfg);
+        w.SetGuide(guide, cfg);
+        var root = (System.Windows.FrameworkElement)w.Content;
+        w.Content = null;
+        SavePng(root, new Size(w.Width, w.Height), png);
+        return 0;
+    }
+
+    // A sample of every item kind, laid out without opening a popup.
+    private static int RunRenderMenu(string png)
+    {
+        var menu = new ContextMenu();
+        MenuTheme.Apply(menu);
+        menu.Items.Add(new MenuItem { Header = Loc.T("Lamp guide") });
+        menu.Items.Add(new Separator());
+        foreach (var h in new[] { "Mode", "Tray Style", "Size", "Sources", "Language · 语言" })
+        {
+            var sub = new MenuItem { Header = Loc.T(h) };
+            sub.Items.Add(new MenuItem());
+            menu.Items.Add(sub);
+        }
+        menu.Items.Add(new MenuItem { Header = Loc.T("Floating"), IsCheckable = true, IsChecked = true });
+        menu.Items.Add(new MenuItem { Header = Loc.T("No sources configured"), IsEnabled = false });
+        menu.Items.Add(new MenuItem { Header = Loc.T("Open config…") });
+        menu.Items.Add(new MenuItem { Header = Loc.T("Reload config") });
+        menu.Items.Add(new Separator());
+        menu.Items.Add(new MenuItem { Header = Loc.T("Quit") });
+        menu.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        SavePng(menu, menu.DesiredSize, png);
+        return 0;
+    }
+
+    private static void SavePng(FrameworkElement root, Size size, string png)
+    {
+        root.Measure(size);
+        root.Arrange(new Rect(size));
+        root.UpdateLayout();
+        var bmp = new System.Windows.Media.Imaging.RenderTargetBitmap((int)(size.Width * 2), (int)(size.Height * 2), 192, 192, System.Windows.Media.PixelFormats.Pbgra32);
+        bmp.Render(root);
+        var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
+        using var f = File.Create(png);
+        enc.Save(f);
     }
 
     private static void WriteStalenessTestFile(string dir, string sid, string state, long ts)

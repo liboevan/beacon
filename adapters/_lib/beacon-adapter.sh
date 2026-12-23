@@ -35,6 +35,14 @@
 #     "exit_reason": "<subagent exit reason, or "" -- subagent_stop only>"
 #   }
 #
+# Optional keys; an adapter that cannot supply them keeps the older behaviour:
+#   name, zellij_session, zellij_pane, distro   row name and jump target (any op)
+#   notify_kind      "permission" | "idle" -- notify
+#   running_agents   ids still running -- turn_end; replaces start/stop counting
+#   running_other    count of other background tasks -- turn_end, subagent_stop
+#   tool_phase       "pre" | "post", with tool_id and in_subagent -- touch
+#   ask_user         question text, when the tool call itself asks the user -- touch
+#
 # `session_end` needs no extra fields beyond "sid" -- it deletes the sid file
 # and this session's private bookkeeping (see beacon_adapter_engine.py's own
 # "session_end" handler), it never writes a record.
@@ -45,10 +53,8 @@
 # truncates these itself, it just hands over the raw text.
 #
 # --- The record schema (what ends up in ~/.beacon/sessions/<sid>.json) -----
-# sid, source, host, who, task, state, reason, ts, cwd, msg -- see
-# docs/event-schema.md "The per-session sid file (the contract)". `reason`
-# qualifies a `waiting` record only ("permission" or "phase_done"); every
-# other state clears it to "".
+# See docs/event-schema.en.md "The per-session sid file (the contract)" for
+# every field.
 #
 # NEVER-RAISE CONTRACT: every function below is best-effort; failures are
 # swallowed and never propagate to the calling adapter's `exit 0`.
@@ -111,9 +117,22 @@ beacon_lib_setup_transport() {
   fi
 }
 
-# --- debug log (best-effort, never fatal) ------------------------------------
+# --- logs (best-effort, never fatal) -----------------------------------------
+# Keeps one previous generation once a log passes the limit (bytes).
+beacon_lib_cap_log() {
+  local size
+  size="$(stat -c %s "$1" 2>/dev/null || echo 0)"
+  [ "$size" -gt "$2" ] && mv -f "$1" "$1.1" 2>/dev/null
+  return 0
+}
+
+# Off by default: the payload holds whole prompts and tool inputs. Turn it on
+# with BEACON_DEBUG=1 or by creating $HOME/.beacon/debug. The file is private
+# to the user and rotates once at 5 MB.
 beacon_lib_debug_log() {
   local state_dir="$1" line="$2"
+  [ "${BEACON_DEBUG:-0}" = 1 ] || [ -e "$HOME/.beacon/debug" ] || return 0
+  beacon_lib_cap_log "$state_dir/debug.log" 5242880
   {
     printf '%s | ' "$(date '+%H:%M:%S' 2>/dev/null)"
     printf '%s\n' "$line"
@@ -136,7 +155,7 @@ beacon_lib_process_event() {
   BEACON_STATE_DIR="$state_dir" \
   BEACON_HOST_NAME="$host" \
   BEACON_SOURCE_NAME="$source" \
-  "$py_bin" "$lib_dir/beacon_adapter_engine.py" 2>>"$state_dir/debug.log"
+  "$py_bin" "$lib_dir/beacon_adapter_engine.py" 2>>"$state_dir/error.log"
   return 0
 }
 

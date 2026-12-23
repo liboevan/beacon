@@ -82,7 +82,8 @@ adapters/
 
 ## 协议(唯一需要标准化/版本化的东西)
 
-每会话记录,在 v1 字段基础上新增两个用于扩展的标识字段:
+每会话记录的核心部分:v1 字段加两个标识字段。之后新增的字段(`reason`、`ask`、
+`since`、`name`、`pid` 等)见完整字段参考 [`event-schema.md`](event-schema.md):
 
 ```json
 {
@@ -91,7 +92,7 @@ adapters/
   "host": "pc-wsl",
   "who": "nikita #a1b2",
   "task": "traffic-light widget",
-  "state": "working|waiting|bg_done",
+  "state": "working|waiting|bg_done|idle",
   "ts": 1737000000,
   "cwd": "/home/dev/projects/myrepo",
   "msg": "optional last-assistant snippet"
@@ -103,7 +104,7 @@ adapters/
 | `sid` | 会话 id(v1 字段,不变——见 [`event-schema.md`](event-schema.md)) |
 | `source` | **新增。** 产生这条记录的 agent 工具:`claude` \| `mimo` \| `opencode` \| …… |
 | `host` | **新增。** 产生这条记录的机器标识(例如 `pc-wsl`、`laptop`、`nuc`) |
-| `who` / `task` / `state` / `ts` / `cwd` / `msg` | 与 v1 完全相同,含义不变(见 [`event-schema.md`](event-schema.md)) |
+| `who` / `task` / `state` / `ts` / `cwd` / `msg` | 来自 v1;`state` 后来增加了 `idle`(见 [`event-schema.md`](event-schema.md)) |
 
 `beacon-serve` 和挂件都只按这份协议处理/展示数据——新增一种工具,只需要
 新增一个能吐出同样协议的 adapter;新增一个平台,靠的是 `source`/`host` 这
@@ -111,8 +112,8 @@ adapters/
 
 **v1 → v2 的兼容性**:`source`/`host` 是新增字段。旧的、不带这两个字段的
 记录按后向兼容处理——缺失时按默认值补齐或就地推导(例如 `source` 默认为
-`claude`,`host` 默认为本机主机名或 `localhost`),协议的其余部分与 v1 逐字
-段保持一致。
+`claude`,`host` 默认为本机主机名或 `localhost`),之后新增的字段也
+都是可选的。
 
 ## beacon-serve
 
@@ -126,12 +127,10 @@ adapters/
   是唯一的访问控制边界(没有 IP 白名单)。如果想让某一次安装继续保持仅回
   环,可以在安装时通过 `BEACON_SERVE_HOST` 覆盖。完整的安全提示见
   [`serve.md`](serve.md)"绑定"一节。
-- **只读**。`beacon-serve` 自己不做任何写入/删除。文件清理(`drop_minutes`)
-  实际上是由挂件的 `SessionStore.Load`(本地目录消费端,`deleteExpired:
-  true`)完成的——生产者一侧(hook)从不基于时间删除会话文件,它只负责
-  写入/更新。如果某台生产者机器在本地目录模式下从来没有挂件轮询它(例如
-  只跑 `beacon-serve` 的无头 NUC),那么今天确实没有任何东西会清理它的旧
-  会话文件——未来在生产者侧做 GC 是一个尚未实现的独立议题。
+- **只读**。`beacon-serve` 自己不做任何写入/删除。残留的会话文件由生产者一侧的
+  `hook.sh` 回收(见 [`event-schema.md`](event-schema.md)"hook 内部记录"),本地目录模式下
+  挂件的 `SessionStore.Load` 也会按 `drop_minutes` 清理。没有挂件的无头主机,
+  只要 `hook.sh` 还在运行,也会被清理。
 - **传输方式:先做 HTTP 轮询。** 挂件按固定间隔对每个 source 发 `GET`。
   理由(附数量级):单次载荷 <1KB,请求频率是每秒几次量级,延迟至多一个
   轮询间隔——对一盏氛围灯来说完全够用;而且是无状态的,天然自愈(挂件或
@@ -229,4 +228,3 @@ adapters/
     不需要改协议)。
   - 一盏硬件信号灯(把三色状态映射到一个物理指示灯,而不只是 Windows 上的
     软件挂件)。
-</content>

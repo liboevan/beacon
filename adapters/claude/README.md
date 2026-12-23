@@ -3,10 +3,12 @@
 The Beacon adapter for Claude Code. Maps Claude Code's 8 hook events onto
 the shared, tool-agnostic state machine in `adapters/_lib/` (see
 `adapters/_lib/beacon-adapter.sh`'s header for the normalized envelope
-contract, and `docs/lamp-semantics.md` for the full working/waiting/bg_done
+contract, and `docs/lamp-semantics.md` for the full state
 spec).
 
-Two variants, same behavior:
+Two variants. They bind the same events; `hook.ps1` follows an earlier set of
+rules (see `docs/event-schema.en.md` "Hook variant parity"). The rest of this file
+describes `hook.sh`.
 
 | Claude Code runs on | File | Bound via |
 |----------------------|------|-----------|
@@ -18,43 +20,40 @@ Two variants, same behavior:
 | Claude Code event | Shared lib op | Notes |
 |--------------------|----------------|-------|
 | `UserPromptSubmit` | `turn_start` | Opens a turn. See "the `<task-notification>` quirk" below for what gets excluded from `task`. |
-| `Notification` | `notify` | Mid-turn genuine ask (always red) vs. an idle "waiting for input" nudge (defers to subagent count) -- same distinction either way. |
-| `Stop` | `turn_end` | Ends a turn. `last_assistant_message` becomes the sid file's `msg` (~110 chars, ellipsis if truncated). |
+| `Notification` | `notify` | `notification_type` becomes `notify_kind`: a `permission_prompt` always turns the session red; an `idle_prompt` never overrides a conclusion already reached. |
+| `Stop` | `turn_end` | Ends a turn. `last_assistant_message` becomes `msg` and is read for a closing mark; `background_tasks` becomes `running_agents` / `running_other`. |
 | `SubagentStart` | `subagent_start` | Adds `agent_id` (or an anonymous slot if absent) to the active count. |
-| `SubagentStop` | `subagent_stop` | Removes it; `bg_done` if that was the last one and the main turn already ended. |
-| `PreToolUse` | `touch` | Keep-alive (v2 wrap-up Pass B). Re-stamps `ts` on the session's existing record without changing state or any other field. |
-| `PostToolUse` | `touch` | Same as `PreToolUse` -- both are bound so `ts` is refreshed both right before and right after each tool call. |
+| `SubagentStop` | `subagent_stop` | Removes it; `bg_done` if nothing else runs and the main turn already ended. Ignored when its start was never seen: Claude Code's internal helpers send only the stop. |
+| `PreToolUse` | `touch` | Keep-alive. `AskUserQuestion` and `ExitPlanMode` also set `ask_user`, which turns the session red with the question's text. |
+| `PostToolUse` | `touch` | Keep-alive; also how an answered permission prompt is noticed (Claude Code has no event for it). |
 | `SessionEnd` | `session_end` | Closed-session zombie fix. Deletes the sid file and this session's private bookkeeping so a closed session contributes to no lamp at all -- see "SessionEnd (session close)" below. |
 
 Any other `hook_event_name` is silently ignored (never-raise contract --
 matches the pre-refactor hook, which only ever branched on the original five
 lifecycle events).
 
-## `reason`: why a `waiting` session is red
+## `reason`
 
-`Notification` and `Stop` are the only two events that ever write `waiting`,
-and each writes a `reason` alongside it so the widget (a documented future
-consumer -- see `docs/event-schema.md` "reason") can eventually distinguish
-them: a genuine mid-turn permission/input ask (`Notification` while
-`main_turn == working`) writes `reason="permission"`; a routine "the turn
-just ended, your move" (`Stop` with nothing left running, or an idle
-`Notification` after the turn already ended) writes
-`reason="phase_done"`. Every other event that writes `working`/`bg_done`
-clears `reason` back to `""` -- it only ever qualifies `waiting`. See
-`docs/event-schema.md` "The per-session sid file (the contract)" for the
-full field reference.
+Every value and the rule that writes it: `docs/lamp-semantics.en.md` "Per-session
+state machine" and "`reason`: qualifying a state".
+
+## Name and pane
+
+On `UserPromptSubmit` and `Stop` the hook also sends the session's `name`
+(from `~/.claude/sessions/<pid>.json`, else the payload's `session_title`, else the
+`claude` process's `--name`) and, from its
+environment, `zellij_session`, `zellij_pane` and `distro`. The widget uses them
+to label a queue row and jump to it; see `docs/attention-queue.en.md`.
 
 ## `SessionEnd` (session close)
 
-Claude Code fires `SessionEnd` when a session closes or exits -- normal
-completion, the user closing the terminal, or the process being killed.
-Without this binding, a session killed mid-turn stayed `working` (green)
-until the widget's `working_max_minutes` safety cap (default 12h), and a
-closed `waiting`/`bg_done` session lingered until it went stale/was dropped
--- a "closed session stays lit" zombie. `session_end` fixes this by deleting
+Claude Code fires `SessionEnd` when a session closes or exits. A killed process
+never fires it: `beacon-serve` filters that record out and `hook.sh`'s garbage
+collection deletes it later (`docs/event-schema.en.md` "Internal hook
+bookkeeping"). `session_end` deletes
 that session's sid file immediately (and this adapter's own private
 per-session bookkeeping file -- `main_turn`/active-subagent-set -- under
-`${TMPDIR}/claude-beacon/agents/<sid>.json` plus its `.lock` file), so a
+`${TMPDIR}/claude-beacon/agents/<sid>.json` plus its lock files), so a
 closed session contributes to no lamp on the very next widget poll. Silent
 no-op if the sid file/bookkeeping is already gone (e.g. already dropped by
 the widget's own stale/drop cutoff). Never toasts.
@@ -72,8 +71,9 @@ is genuinely still running.
 turn is long because it's calling tools, so binding both events to the
 shared lib's `touch` op re-stamps `ts` on every tool call, keeping a
 genuinely-active session's file fresh without any background process.
-`touch` **only** updates `ts` -- it never creates a new session file and
-never changes `state`/`who`/`cwd`/`task`/`msg`; if no session file exists yet
+`touch` never creates a new session file and never changes
+`who`/`cwd`/`task`/`msg`. It changes `state` in two cases only: a tool call that
+asks the user something, and the tool calls that show a prompt was answered. If no session file exists yet
 for this `sid` (state not yet established by `turn_start`), it's a silent
 no-op. See `adapters/_lib/beacon_adapter_engine.py`'s `touch` handler (and
 `adapters/_lib/beacon-adapter.ps1`'s equivalent case) for the implementation,
@@ -88,7 +88,8 @@ and the widget side of this same fix (`working_max_minutes`) in
   `prompt` is NOT something the user typed -- confirmed example: it starts
   with `<task-notification>\n<task-id>...`. `hook.sh`/`hook.ps1` detect this
   (a small, documented marker list: `<task-notification`, `<system-reminder`,
-  `[system notification`, and the substring `not user input`) and set the
+  `[system notification`, `<agent-message`, `another claude session sent a
+  message`, and the substring `not user input`) and set the
   envelope's `task_opaque`/`taskOpaque` flag, which tells the shared lib to
   preserve whatever `task` is already on file instead of overwriting it with
   this noise. This detection is Claude-specific -- a different tool's
@@ -102,9 +103,9 @@ and the widget side of this same fix (`working_max_minutes`) in
   of the 8 events) restamps `ts` to "now" -- there's no event that updates
   state/msg/task without also bumping `ts`. This matters for the widget's
   staleness math (`stale_minutes`/`drop_minutes`): a "waiting"/"bg_done"
-  session that's genuinely abandoned (no events firing) is meant to
-  eventually go stale/dropped -- that's by design (they're awaiting-Evan
-  states). A "working" session is different: `PreToolUse`/`PostToolUse`
+  session that's genuinely abandoned (no events firing) eventually
+  goes stale/dropped, unless `beacon-serve` marks it `alive`: then it stays in the
+  queue, and stays red if it waits for a specific answer. A "working" session is different: `PreToolUse`/`PostToolUse`
   (see "Keep-alive" above) restamp `ts` on every tool call, and the widget's
   own `working_max_minutes` cutoff (not `stale_minutes`/`drop_minutes`)
   applies to "working" regardless -- see `docs/lamp-semantics.md`

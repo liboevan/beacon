@@ -54,7 +54,7 @@ public sealed class BeaconConfig
     // session's natural terminator is the hook's Stop event, not a timeout
     // (unlike "waiting"/"bg_done", which ARE awaiting-Evan states and should
     // still clear on the short stale_minutes/drop_minutes above if
-    // abandoned), so a long real task must not go stale/get its file dropped
+    // abandoned, unless verified alive -- see Staleness.cs), so a long real task must not go stale/get its file dropped
     // just because stale_minutes/drop_minutes elapsed with no sub-event. This
     // is instead the sole cutoff (both "stops counting for the lamp" and
     // "delete the file") applied to a "working" record: generous by design,
@@ -63,6 +63,7 @@ public sealed class BeaconConfig
     public int WorkingMaxMinutes = 720;
     public int DoneBlinkSeconds = 6;    // brief amber blink right when a session enters "bg_done"
     public string Mode = "both";        // floating | tray | both -- which surface(s) render
+    public string Language = "auto";     // auto (follow Windows) | zh | en -- see Loc.cs
     public string TrayStyle = "combined"; // combined | separate -- one mini 3-lamp tray icon, or 3 independent full-size single-lamp tray icons. Only relevant when mode is tray or both
     public string WorkingEffect = "solid"; // solid | pulse -- how the green ("working") lamp renders while lit
     public double BackgroundOpacity = 1.0; // housing Border's Background alpha ONLY, clamped 0.0-1.0; the 3 lamp Ellipses always stay fully opaque and Window.Opacity is never touched (see MainWindow.ApplyBackgroundOpacity). 0 = fully transparent backplate (only the border outline + solid lamps visible), 1 = opaque backplate (default, original always-on look)
@@ -106,12 +107,12 @@ public sealed class BeaconConfig
     // MainWindow.TriggerGreenAckPulse.
     public bool EntryPulse = true;
 
-    // Red-escalation: a "waiting" (red) session left unattended past this
+    // Red-escalation: an urgent (SessionRecord.IsUrgent) session left unattended past this
     // many minutes gets one escalation step (a brighter red -- see
     // BeaconConfig.Brighten), on both the floating widget and the tray.
     // 0 = disabled. Based on the WIDGET's own first-seen-red clock per
     // session, not the record's "ts" -- see LampEffectsState's class
-    // comment for why "ts" doesn't reliably mark entry-to-waiting.
+    // comment for why "ts" doesn't reliably mark when the wait began.
     public int RedEscalateMinutes = 5;
 
     // Idle-heartbeat: when every lamp is off (no sessions, or every source
@@ -289,6 +290,7 @@ public sealed class BeaconConfig
   ""_options"": {
     ""mode"": ""floating | tray | both"",
     ""tray_style"": ""combined | separate"",
+    ""language"": ""auto | zh | en"",
     ""off_style"": ""neutral | tinted"",
     ""working_effect"": ""solid | pulse"",
     ""toast"": ""red | all | off""
@@ -306,8 +308,9 @@ public sealed class BeaconConfig
   // blink.
   ""entry_pulse"": true,
 
-  // Minutes a session can stay ""waiting"" (red) before its blink escalates
-  // one step (brighter). 0 = disabled.
+  // Minutes a session can wait for a specific answer (permission, question,
+  // decision) before its red blink escalates one step (brighter).
+  // 0 = disabled.
   ""red_escalate_minutes"": 5,
 
   // Faint, slow ""alive"" pulse across all 3 dots when every lamp is off, so
@@ -416,6 +419,11 @@ public sealed class BeaconConfig
   // single-lamp tray icons. Live-switchable from the settings menu.
   ""tray_style"": ""combined"",
 
+  // Language of the menu, the queue and the lamp guide: auto = follow the
+  // Windows display language, zh = Chinese, en = English. Live-switchable
+  // from the settings menu.
+  ""language"": ""auto"",
+
   // ---- Timing / lifecycle ----
 
   // How often (ms) the widget re-scans the sessions directory.
@@ -435,11 +443,13 @@ public sealed class BeaconConfig
 
   // Minutes with no update before a session stops counting toward any lamp.
   // Does NOT apply to a ""working"" session -- see working_max_minutes below,
-  // its own separate (and much more generous) cutoff.
+  // its own separate (and much more generous) cutoff. With beacon-serve, a
+  // live session waiting for a specific answer is exempt too.
   ""stale_minutes"": 15,
 
   // Minutes with no update before a session's file is deleted. Does NOT
-  // apply to a ""working"" session -- see working_max_minutes below.
+  // apply to a ""working"" session -- see working_max_minutes below. With
+  // beacon-serve, a live session never leaves the widget.
   ""drop_minutes"": 20,
 
   // Safety cap for ""working"" sessions ONLY: a working session's natural
@@ -454,8 +464,7 @@ public sealed class BeaconConfig
   // ---- Toast ----
 
   // Windows toast gating -- read by the hook, not the widget: red = toast
-  // only on red/""waiting"", all = toast on every state change, off = never
-  // toast.
+  // when a session asks for input, all = also when a turn ends, off = never.
   ""toast"": ""red"",
 
   // ---- Multi-source (v2 -- see docs/architecture-v2.md) ----
@@ -547,6 +556,7 @@ public sealed class BeaconConfig
             if (root.TryGetProperty("done_blink_seconds", out v) && v.TryGetInt32(out iv)) cfg.DoneBlinkSeconds = iv;
             if (root.TryGetProperty("mode", out v) && v.ValueKind == JsonValueKind.String) cfg.Mode = v.GetString() ?? cfg.Mode;
             if (root.TryGetProperty("tray_style", out v) && v.ValueKind == JsonValueKind.String) cfg.TrayStyle = v.GetString() ?? cfg.TrayStyle;
+            if (root.TryGetProperty("language", out v) && v.ValueKind == JsonValueKind.String) cfg.Language = (v.GetString() ?? cfg.Language).Trim().ToLowerInvariant();
             if (root.TryGetProperty("working_effect", out v) && v.ValueKind == JsonValueKind.String) cfg.WorkingEffect = v.GetString() ?? cfg.WorkingEffect;
             // Legacy read: an existing config.json from before this key was
             // renamed may still have the old "transparent" bool (the wrong
@@ -742,6 +752,10 @@ public sealed class BeaconConfig
     // settings menu's Tray Style submenu (Combined / Separate).
     public static void SaveTrayStyle(string trayStyle) =>
         MutateConfigFile(obj => obj["tray_style"] = trayStyle);
+
+    // Same contract as SaveMode, for the Language submenu.
+    public static void SaveLanguage(string language) =>
+        MutateConfigFile(obj => obj["language"] = language);
 
     // Persists just the "scale" key back to config.json, same
     // preserve-everything-else contract as SaveMode. Called from the

@@ -34,8 +34,8 @@ namespace Beacon;
 // same hwnd and the same WM_TRAYICON callback message, so right-clicking
 // *any* of them routes through the identical WndProc -> ShowMenuAtCursor
 // path below -- which of the (possibly several) icons was actually clicked
-// never matters, since the action is always "open the one shared menu at
-// the cursor".
+// never matters: a right-click opens the one shared menu at the cursor, a
+// left-click opens the attention queue.
 public sealed class TrayIcon : IDisposable
 {
     private const int WM_TRAYICON = 0x8000 + 1; // WM_APP + 1, our custom callback message
@@ -158,6 +158,7 @@ public sealed class TrayIcon : IDisposable
     private readonly ContextMenu _menu;
     private HwndSource? _hwndSource;
     private IntPtr _hwnd;
+    private readonly Action<Point> _onLeftClick;
 
     // Empty until the first UpdateState() call builds the slot list for
     // whatever style is current -- see BuildSlots(). Show()/Hide() only
@@ -166,8 +167,9 @@ public sealed class TrayIcon : IDisposable
     private List<Slot> _slots = new();
     private string _style = ""; // deliberately not a valid style -- forces BuildSlots() on the very first UpdateState() call
 
-    public TrayIcon(Window owner, ContextMenu menu)
+    public TrayIcon(Window owner, ContextMenu menu, Action<Point> onLeftClick)
     {
+        _onLeftClick = onLeftClick;
         _owner = owner;
         _menu = menu;
 
@@ -185,7 +187,7 @@ public sealed class TrayIcon : IDisposable
         if (msg != WM_TRAYICON) return IntPtr.Zero;
 
         // wParam carries which icon id fired this -- deliberately unused:
-        // every icon this class manages opens the exact same shared menu,
+        // every icon this class manages behaves the same,
         // so which one was clicked never changes the outcome.
         var mouseMsg = lParam.ToInt32();
         if (mouseMsg == WM_RBUTTONUP || mouseMsg == WM_CONTEXTMENU)
@@ -193,14 +195,33 @@ public sealed class TrayIcon : IDisposable
             ShowMenuAtCursor();
             handled = true;
         }
+        else if (mouseMsg == WM_LBUTTONUP)
+        {
+            if (CursorInDips() is { } p) _onLeftClick(p);
+            handled = true;
+        }
         return IntPtr.Zero;
     }
 
     private void ShowMenuAtCursor()
     {
-        if (!GetCursorPos(out var pt)) return;
-
         try { SetForegroundWindow(_hwnd); } catch { /* best-effort */ }
+        if (CursorInDips() is not { } dipPoint) return;
+
+        _menu.Placement = PlacementMode.AbsolutePoint;
+        _menu.PlacementTarget = _owner;
+        _menu.HorizontalOffset = dipPoint.X;
+        _menu.VerticalOffset = dipPoint.Y;
+        _menu.IsOpen = true;
+    }
+
+    private Point? CursorInDips() => CursorInDips(_hwndSource);
+
+    internal static Point? CursorInDips(Window w) => CursorInDips(PresentationSource.FromVisual(w));
+
+    private static Point? CursorInDips(PresentationSource? source)
+    {
+        if (!GetCursorPos(out var pt)) return null;
 
         // GetCursorPos returns physical screen pixels, but Popup
         // HorizontalOffset/VerticalOffset for AbsolutePoint are interpreted
@@ -214,17 +235,12 @@ public sealed class TrayIcon : IDisposable
         // stays correct if the widget is ever on a non-primary monitor with
         // a different scale) before handing the point to the Popup.
         var dipPoint = new Point(pt.X, pt.Y);
-        if (_hwndSource?.CompositionTarget is { } target)
+        if (source?.CompositionTarget is { } target)
         {
             try { dipPoint = target.TransformFromDevice.Transform(dipPoint); }
             catch { /* best-effort -- fall back to raw pixel coords */ }
         }
-
-        _menu.Placement = PlacementMode.AbsolutePoint;
-        _menu.PlacementTarget = _owner;
-        _menu.HorizontalOffset = dipPoint.X;
-        _menu.VerticalOffset = dipPoint.Y;
-        _menu.IsOpen = true;
+        return dipPoint;
     }
 
     // uFlags always carries NIF_GUID as its base -- every add/modify/delete

@@ -18,6 +18,7 @@ public sealed class LampResult
     // lamp-position order (see LampReducer.Reduce's label section).
     // Empty when nothing is active.
     public string ContextLabel = "";
+    public SessionRecord? Pick { get; init; } // the session the label describes
 }
 
 // Pure, stateless reduction: given the current set of session files and
@@ -47,26 +48,30 @@ public static class LampReducer
         // and instead uses cfg.WorkingMaxMinutes -- its natural terminator is
         // the hook's Stop event, not a timeout, so a long real task must not
         // silently stop lighting green just because no sub-event landed
-        // within stale_minutes.
+        // within stale_minutes. An alive session waiting for a specific answer
+        // never goes stale either.
         var active = new List<(SessionRecord Rec, long AgeSec)>();
         foreach (var s in sessions)
         {
             var ageSec = Math.Max(0, nowSec - s.Ts);
-            if (Staleness.IsPastCutoff(s, ageSec / 60.0, cfg.StaleMinutes, cfg)) continue;
+            if (Staleness.IsLampStale(s, ageSec / 60.0, cfg)) continue;
             active.Add((s, ageSec));
         }
 
-        // RED lamp -- blink when >=1 session is "waiting" (the hook's state
-        // name for "needs you" -- see adapters/claude/hook.sh). Physical
+        // RED lamp -- blink when >=1 session waits for a specific answer
+        // (permission, question, decision), solid when a turn merely ended
+        // (reason "phase_done"). An urgent session wins the label. Physical
         // position and triggering state are both unchanged by the
         // color-semantics swap below.
         SessionRecord? waitingPick = null;
         foreach (var (rec, _) in active)
         {
             if (!IsState(rec, "waiting")) continue;
-            if (waitingPick is null || rec.Ts > waitingPick.Ts) waitingPick = rec;
+            if (waitingPick is null
+                || (rec.IsUrgent && !waitingPick.IsUrgent)
+                || (rec.IsUrgent == waitingPick.IsUrgent && rec.Ts > waitingPick.Ts)) waitingPick = rec;
         }
-        var red = waitingPick is not null ? LampEffect.Blink : LampEffect.Off;
+        var red = waitingPick is null ? LampEffect.Off : waitingPick.IsUrgent ? LampEffect.Blink : LampEffect.Solid;
 
         // AMBER lamp -- fed by "bg_done" (background completion): brief
         // blink right as a session enters "bg_done" (within
@@ -115,12 +120,10 @@ public static class LampReducer
         // Label priority is state-priority (waiting > bg_done > working),
         // not lamp-position order -- deliberately independent of which
         // physical lamp each state now lights.
-        var label = "";
-        if (red == LampEffect.Blink && waitingPick is not null) label = FormatLabel(waitingPick, tagHostSource);
-        else if (amber != LampEffect.Off && bgDonePick is not null) label = FormatLabel(bgDonePick, tagHostSource);
-        else if (green == LampEffect.Solid && workingPick is not null) label = FormatLabel(workingPick, tagHostSource);
+        var pick = red != LampEffect.Off ? waitingPick : amber != LampEffect.Off ? bgDonePick : workingPick;
+        var label = pick is null ? "" : FormatLabel(pick, tagHostSource);
 
-        return new LampResult { Red = red, Amber = amber, Green = green, ContextLabel = label };
+        return new LampResult { Red = red, Amber = amber, Green = green, ContextLabel = label, Pick = pick };
     }
 
     private static bool IsState(SessionRecord rec, string state) =>
@@ -128,7 +131,7 @@ public static class LampReducer
 
     private static string FormatLabel(SessionRecord s, bool tagHostSource)
     {
-        var who = string.IsNullOrWhiteSpace(s.Who) ? "session" : s.Who;
+        var who = !string.IsNullOrWhiteSpace(s.Name) ? s.Name : string.IsNullOrWhiteSpace(s.Who) ? "session" : s.Who;
         var task = string.IsNullOrWhiteSpace(s.Task) ? "" : s.Task;
         var label = task.Length > 0 ? $"{who} — {task}" : who;
         if (tagHostSource)

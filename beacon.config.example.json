@@ -16,6 +16,7 @@
   "_options": {
     "mode": "floating | tray | both",
     "tray_style": "combined | separate",
+    "language": "auto | zh | en",
     "off_style": "neutral | tinted",
     "working_effect": "solid | pulse",
     "toast": "red | all | off"
@@ -33,8 +34,9 @@
   // blink.
   "entry_pulse": true,
 
-  // Minutes a session can stay "waiting" (red) before its blink escalates
-  // one step (brighter). 0 = disabled.
+  // Minutes a session can wait for a specific answer (permission, question,
+  // decision) before its red blink escalates one step (brighter).
+  // 0 = disabled.
   "red_escalate_minutes": 5,
 
   // Faint, slow "alive" pulse across all 3 dots when every lamp is off, so
@@ -143,6 +145,11 @@
   // single-lamp tray icons. Live-switchable from the settings menu.
   "tray_style": "combined",
 
+  // Language of the menu, the queue and the lamp guide: auto = follow the
+  // Windows display language, zh = Chinese, en = English. Live-switchable
+  // from the settings menu.
+  "language": "auto",
+
   // ---- Timing / lifecycle ----
 
   // How often (ms) the widget re-scans the sessions directory.
@@ -162,11 +169,13 @@
 
   // Minutes with no update before a session stops counting toward any lamp.
   // Does NOT apply to a "working" session -- see working_max_minutes below,
-  // its own separate (and much more generous) cutoff.
+  // its own separate (and much more generous) cutoff. With beacon-serve, a
+  // live session waiting for a specific answer is exempt too.
   "stale_minutes": 15,
 
   // Minutes with no update before a session's file is deleted. Does NOT
-  // apply to a "working" session -- see working_max_minutes below.
+  // apply to a "working" session -- see working_max_minutes below. With
+  // beacon-serve, a live session never leaves the widget.
   "drop_minutes": 20,
 
   // Safety cap for "working" sessions ONLY: a working session's natural
@@ -181,8 +190,7 @@
   // ---- Toast ----
 
   // Windows toast gating -- read by the hook, not the widget: red = toast
-  // only on red/"waiting", all = toast on every state change, off = never
-  // toast.
+  // when a session asks for input, all = also when a turn ends, off = never.
   "toast": "red",
 
   // ---- Multi-source (v2 -- see docs/architecture-v2.md) ----

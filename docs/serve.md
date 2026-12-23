@@ -6,9 +6,8 @@
 > 档描述 `serve/beacon_serve.py` 这个组件——把某台生产者主机本地的 sessions
 > 目录,通过只读 HTTP 暴露出来,供挂件的多 `sources` 消费(见
 > [`architecture-v2.md`](architecture-v2.md)"beacon-serve"一节的设计背景,
-> [`config.md`](config.md)"sources"一节的挂件侧配置)。这次 2026-07 wrap-up
-> 没有改动 `beacon_serve.py` 本身——改动的是安装侧(见下方"绑定"、
-> [`install.md`](install.md)"生产者安装")。
+> [`config.md`](config.md)"sources"一节的挂件侧配置)。安装侧见下方
+> "绑定"和 [`install.md`](install.md)"生产者安装"。
 >
 > 见下方"绑定"一节——**已安装**的服务(`install/install-serve.sh` 生成的
 > systemd 单元)默认绑定 `0.0.0.0`(不再仅回环),这样才能通过 LAN 或你自己
@@ -31,7 +30,8 @@ GET /sessions
 ```
 
 返回 200 + 一个 JSON 数组,数组的每一项是 sessions 目录里当前每一个能被正确
-解析的 `*.json` 文件内容(原样透传,不做字段补全——缺失的 `source`/`host`
+解析的 `*.json` 文件内容(进程已不在的记录会被滤掉,确认存活的会加上 `alive`,见"pid 存活性回收器";
+其余原样透传,不做字段补全——缺失的 `source`/`host`
 等字段由**消费端**去做默认值/推导,见 [`architecture-v2.md`](architecture-v2.md)
 "v1 → v2 的兼容性")。任何解析失败的文件(半写入、损坏)在这一次请求里都会
 被静默跳过,不会让服务崩溃或让整个响应失败。
@@ -62,18 +62,17 @@ Bearer token——每个请求都必须带 `Authorization: Bearer <token>`,用
 **安全提示:** 绑定 `0.0.0.0` 会把 `/sessions` 暴露在这台主机的每一张网卡
 上,而不只是你选定的那一张——没有 IP 白名单。此时 bearer token(见下文)
 是唯一的访问控制边界。这是一个可以接受的取舍,因为(a)每个请求仍然必须
-带 token,并以恒定时间比较;(b)暴露出去的数据本身敏感度很低(每会话的
-`working`/`waiting`/`bg_done` 状态、一个任务标签、一个 cwd——不含任何凭证、
-代码,或超出简短 last-assistant 片段的消息内容)。可达性本身——某台远程
+带 token,并以恒定时间比较;(b)暴露出去的数据有限——状态、任务标签、
+cwd、会话名、pane 位置,以及两段短文字:最后回复的片段(约 110 字符)和会话在等
+什么(`ask`,约 200 字符)。后两者可能引用命令或对话内容。可达性本身——某台远程
 挂件到底能不能路由到这台主机的地址——是你自己的网络设置(Tailscale、
 VPN、LAN),完全不属于 `beacon-serve` 及其安装脚本的范围。
 
 ## 只读
 
-这个进程**从不**往 sessions 目录写入或删除任何东西。会话文件的清理
-(`drop_minutes` 等价的生命周期管理)始终是生产者一侧的职责——目前这份职责
-其实落在挂件的 `SessionStore.Load(..., deleteExpired: true)` 里(本地目录消
-费者路径);`beacon-serve` 完全不参与、也不需要参与这件事。
+这个进程**从不**往 sessions 目录写入或删除任何东西。清理由别处负责:`hook.sh` 的
+垃圾回收(见 [`event-schema.md`](event-schema.md)"hook 内部记录"),以及本地目录模式下
+挂件的 `SessionStore.Load(..., deleteExpired: true)`。
 
 ## pid 存活性回收器(pid-liveness reaper)
 
@@ -87,10 +86,9 @@ cutoff `stale_minutes`/`drop_minutes`。如果拥有这个会话的 Claude Code 
 绿灯钉在那里长达 12 小时。
 
 **修法**:`load_sessions()` 在把记录返回给 handler 之前,会先套一层存活性
-过滤器。一条 `working` 记录会**从 `/sessions` 响应里被省略**(绝不会从磁盘上
+过滤器。一条记录(不论状态)会**从 `/sessions` 响应里被省略**(绝不会从磁盘上
 删除——上文的只读契约不变),条件是以下**全部**满足:
 
-- `state == "working"`
 - 记录里带有一个整数类型的 `pid`
 - 这台主机有 `/proc`(Linux/WSL——没有 `/proc` 的话 pid 就没有意义)
 - 记录的 `host` 与这台服务器自己的 `socket.gethostname()` 一致(pid 只在
@@ -102,7 +100,14 @@ cutoff `stale_minutes`/`drop_minutes`。如果拥有这个会话的 Claude Code 
 记录里的 `pid_start` 与该 pid 当前的启动时间不一致(这个 pid 在记录写入之后
 被一个不相关的进程复用了)。
 
-其余每一种记录——没有 pid 的、非 `working` 的、来自另一台主机的,或者服务
+通过检查的记录会带上 `"alive": true`(只在响应里,不写磁盘)。挂件据此让会话一直留在
+队列里,并让等待具体答复的红灯不过期。
+
+本机的 Claude Code 会话,`name` 还会换成 `~/.claude/sessions/<pid>.json` 里的当前名字(同样只在
+响应里;读不到就保留原值),见 [`event-schema.md`](event-schema.md) 的 `name`。这是本服务唯一
+了解具体工具的地方。
+
+其余每一种记录——没有 pid 的、来自另一台主机的,或者服务
 跑在非 Linux 主机上的——都原样透传,不受任何影响。检查某一条记录时如果出
 现任何异常,一律**失败即保留(fail open)**:保留这条记录而不是把它藏起来,
 这样一次解析上的小故障绝不会让一个真正活着的、红灯/`waiting` 的会话从挂件
@@ -153,7 +158,7 @@ systemd 服务(`systemctl --user enable --now beacon-serve`)是安装脚本之�
 | `--port` | `BEACON_SERVE_PORT` | `7691` | 绑定端口 |
 | `--token` | `BEACON_SERVE_TOKEN` | *(不设置)* | bearer token,优先级最高 |
 | `--token-file` | `BEACON_SERVE_TOKEN_FILE` | `~/.beacon/token` | 从文件读取 bearer token——**唯一权威来源**;`--token`/`$BEACON_SERVE_TOKEN` 若设置则覆盖它。都没有则生成一个随机临时 token 并在启动时打印一次 |
-| `--no-reap` | `BEACON_SERVE_REAP`(`0`/`false`/`off`) | 回收器默认开启 | 关闭本次运行的 pid 存活性回收器——原样提供磁盘上读到的每一条记录,包括 owning 进程已经死亡/被挂起的 `working` 记录。见上文"pid 存活性回收器" |
+| `--no-reap` | `BEACON_SERVE_REAP`(`0`/`false`/`off`) | 回收器默认开启 | 关闭本次运行的 pid 存活性回收器——原样提供磁盘上读到的每一条记录,包括 owning 进程已经死亡/被挂起的记录,也不再加 `alive`。见上文"pid 存活性回收器" |
 
 命令行参数优先于环境变量;`--token`/`$BEACON_SERVE_TOKEN` 优先于 `--token-file`。
 

@@ -25,6 +25,22 @@ public sealed class SessionRecord
     [JsonPropertyName("ts")] public long Ts { get; set; }
     [JsonPropertyName("source")] public string Source { get; set; } = "";
     [JsonPropertyName("host")] public string Host { get; set; } = "";
+    // Attention-queue fields. All optional: a producer that omits them still
+    // lights the lamps, its row just has less to show and cannot be jumped to.
+    [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+    [JsonPropertyName("ask")] public string Ask { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("since")] public long Since { get; set; }
+    [JsonPropertyName("zellij_session")] public string ZellijSession { get; set; } = "";
+    [JsonPropertyName("zellij_pane")] public string ZellijPane { get; set; } = "";
+    [JsonPropertyName("distro")] public string Distro { get; set; } = "";
+    // Set by beacon-serve once it has verified the owning process is running.
+    [JsonPropertyName("alive")] public bool Alive { get; set; }
+
+    // Waiting for a specific answer, as opposed to a turn that merely ended.
+    [JsonIgnore] public bool IsUrgent =>
+        string.Equals(State, "waiting", StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(Reason, "phase_done", StringComparison.OrdinalIgnoreCase);
 
     // v1 -> v2 back-compat defaulting (see docs/architecture-v2.md "v1 →
     // v2 的兼容性"): a record missing "state"/"source"/"host" (i.e. an

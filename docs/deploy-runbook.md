@@ -158,7 +158,7 @@ ls ~/.beacon/sessions/
 # 跑这个工具做一次真实的操作(比如问 Claude Code 一个问题)之后再看一次:
 ls ~/.beacon/sessions/
 # 期望:多出一个新的 <session_id>.json 文件,内容里 state 是
-# working/waiting/bg_done 之一
+# working/waiting/bg_done/idle 之一
 cat ~/.beacon/sessions/*.json | tail -c 500
 ```
 
@@ -308,7 +308,7 @@ echo '{"hook_event_name":"UserPromptSubmit","session_id":"filemode-test","cwd":"
 ```powershell
 Get-ChildItem "$env:USERPROFILE\.beacon\sessions"
 # 跑一次真实的 Claude Code 回合之后再看一次——期望多出一个新的 <sid>.json,
-# 内容里 state 是 working/waiting/bg_done 之一。
+# 内容里 state 是 working/waiting/bg_done/idle 之一。
 ```
 
 (b1 和 b2 最终都把文件落在**同一个**目录里——这正是 b2 要用 windows-mount

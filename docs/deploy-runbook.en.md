@@ -172,7 +172,7 @@ ls ~/.beacon/sessions/
 # Do one real turn with the tool (e.g. ask Claude Code a question), then:
 ls ~/.beacon/sessions/
 # expect: a new <session_id>.json file, with "state" one of
-# working/waiting/bg_done
+# working/waiting/bg_done/idle
 cat ~/.beacon/sessions/*.json | tail -c 500
 ```
 
@@ -336,7 +336,7 @@ local-dir branch).
 ```powershell
 Get-ChildItem "$env:USERPROFILE\.beacon\sessions"
 # Do one real Claude Code turn, then look again -- expect a new <sid>.json
-# with "state" one of working/waiting/bg_done.
+# with "state" one of working/waiting/bg_done/idle.
 ```
 
 (b1 and b2 both land files in the SAME directory — that's the whole point of

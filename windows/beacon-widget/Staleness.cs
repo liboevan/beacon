@@ -12,7 +12,8 @@ namespace Beacon;
 //
 // "waiting" and "bg_done" are different: they're awaiting-Evan states, so if
 // one sits abandoned it SHOULD still clear on the existing short
-// stale_minutes/drop_minutes -- only "working" gets the exemption.
+// stale_minutes/drop_minutes -- unless beacon-serve verified the process as
+// alive, see IsDropped and IsLampStale below.
 //
 // Shared by SessionStore (the file-drop decision in Load(), and the
 // non-deleting FilterFresh()) and LampReducer (the lamp-participation
@@ -23,6 +24,17 @@ public static class Staleness
 {
     public static bool IsWorking(SessionRecord rec) =>
         string.Equals(rec.State, "working", StringComparison.OrdinalIgnoreCase);
+
+    // Drops out of the widget altogether. A verified-alive session never does:
+    // its row stays in the queue until the session closes.
+    public static bool IsDropped(SessionRecord rec, double ageMinutes, BeaconConfig cfg) =>
+        !rec.Alive && IsPastCutoff(rec, ageMinutes, cfg.DropMinutes, cfg);
+
+    // Stops lighting a lamp. An alive session waiting for a specific answer
+    // stays red until answered; one that merely finished goes quiet after
+    // stale_minutes, or every open session would keep the strip lit.
+    public static bool IsLampStale(SessionRecord rec, double ageMinutes, BeaconConfig cfg) =>
+        !(rec.Alive && rec.IsUrgent) && IsPastCutoff(rec, ageMinutes, cfg.StaleMinutes, cfg);
 
     // True once `rec` (currently `ageMinutes` old) has aged past whichever
     // cutoff applies to its state:

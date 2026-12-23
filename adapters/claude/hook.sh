@@ -32,6 +32,7 @@
 # fallback. See adapters/_lib/beacon-adapter.sh's beacon_lib_setup_transport
 # and docs/event-schema.md "sid-file write location" for the full story.
 
+umask 077  # records and logs carry prompt text
 input=$(cat 2>/dev/null)
 state_dir="${TMPDIR:-/tmp}/claude-beacon"
 mkdir -p "$state_dir" 2>/dev/null
@@ -43,6 +44,7 @@ source "$LIB_DIR/beacon-adapter.sh"
 
 # --- debug log (best-effort, never fatal) -----------------------------------
 beacon_lib_debug_log "$state_dir" "$input"
+beacon_lib_cap_log "$state_dir/error.log" 1048576
 
 # --- resolve sessions_dir / config_path for this invocation ------------------
 beacon_lib_setup_transport "$state_dir"
@@ -60,15 +62,17 @@ PY_BIN="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
 # envelope (see adapters/_lib/beacon-adapter.sh "The normalized envelope").
 # This is the ONLY place Claude Code's own field names (hook_event_name,
 # session_id, cwd, agent_type, prompt, message, last_assistant_message,
-# agent_id, exit_reason) and quirks (the <task-notification> system-injected
+# agent_id, exit_reason, session_title, notification_type, background_tasks,
+# tool_*) and quirks (the <task-notification> system-injected
 # prompt marker list) are read -- see adapters/claude/README.md.
 # ---------------------------------------------------------------------------
-export CC_INPUT="$input"
-envelope=$("$PY_BIN" - <<'PY' 2>>"$state_dir/debug.log"
+# The payload goes in on fd 3, not through the environment: one variable is
+# limited to 128 KB, and a large tool output would lose the whole event.
+envelope=$("$PY_BIN" - 3<<<"$input" <<'PY' 2>>"$state_dir/error.log"
 import json, os, sys
 
 try:
-    d = json.loads(os.environ.get("CC_INPUT", "") or "{}")
+    d = json.loads(os.fdopen(3, encoding="utf-8", errors="replace").read().strip() or "{}")
 except Exception as e:
     print("beacon: bad payload json:", e, file=sys.stderr)
     sys.exit(0)
@@ -83,9 +87,9 @@ event = d.get("hook_event_name", "")
 # adapters/_lib/beacon_adapter_engine.py's own "touch" handler and
 # adapters/claude/README.md "Keep-alive"): a long "working" turn is long
 # because it's calling tools, so re-stamping `ts` on every tool call keeps a
-# genuinely-active session fresh without any background process, without
-# ever fabricating a state transition (touch only ever re-stamps `ts` on
-# whatever state already on file). SessionEnd maps to "session_end" -- the
+# genuinely-active session fresh without any background process. The same
+# calls show when the user is asked something and when a prompt has been
+# answered. SessionEnd maps to "session_end" -- the
 # closed-session zombie fix: a session that's gone should contribute to no
 # lamp at all, see adapters/_lib/beacon_adapter_engine.py's own
 # "session_end" handler.
@@ -128,6 +132,8 @@ SYSTEM_PROMPT_MARKERS = (
     "<task-notification",
     "<system-reminder",
     "[system notification",
+    "<agent-message",
+    "another claude session sent a message",
     "not user input",  # substring match, not a prefix -- see below
 )
 
@@ -151,7 +157,7 @@ envelope = {"op": op, "sid": sid, "cwd": cwd, "label": label}
 # process (the python interpreter running this heredoc) up through
 # beacon-adapter.sh -> hook.sh -> the owning `claude` process, so
 # beacon-serve can later tell whether that `claude` process is still alive
-# and drop a `working` record whose owner has died/been suspended instead of
+# and drop a record whose owner has died/been suspended instead of
 # pinning the green lamp for up to working_max_minutes. Linux/WSL-only (reads
 # /proc); best-effort and silent on any failure -- never-raise contract, this
 # only ever omits the two keys below, it never raises out of this block.
@@ -196,24 +202,86 @@ try:
         if _claude_pid_start is not None:
             envelope["session_pid_start"] = _claude_pid_start
 except Exception:
-    pass
+    _claude_pid = None
+
+
+# --- attention-queue fields: the row's name and where its pane is ----------
+def _session_name():
+    # Claude Code's session registry first: it has a /rename that
+    # session_title does not carry. A "derived" name is only a placeholder.
+    try:
+        root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        with open(f"{root}/sessions/{_claude_pid}.json") as f:
+            reg = json.load(f)
+        if reg.get("sessionId") == sid and reg.get("nameSource") != "derived" and reg.get("name"):
+            return str(reg["name"]).strip()
+    except Exception:
+        pass
+    title = (d.get("session_title") or "").strip()
+    if title:
+        return title
+    try:
+        with open(f"/proc/{_claude_pid}/cmdline") as f:
+            argv = f.read().split("\0")
+        return argv[argv.index("--name") + 1].strip()
+    except Exception:
+        return ""
+
+
+if op in ("turn_start", "turn_end"):
+    name = _session_name()
+    if name:
+        envelope["name"] = name
+    envelope["zellij_session"] = os.environ.get("ZELLIJ_SESSION_NAME", "")
+    envelope["zellij_pane"] = os.environ.get("ZELLIJ_PANE_ID", "")
+    envelope["distro"] = os.environ.get("WSL_DISTRO_NAME", "")
+
+
+def _running(exclude=""):
+    """(subagent ids, count of other tasks) still running, or (None, 0) when
+    this Claude Code version does not send background_tasks."""
+    tasks = d.get("background_tasks")
+    if not isinstance(tasks, list):
+        return None, 0
+    live = [t for t in tasks if isinstance(t, dict) and t.get("status") == "running" and t.get("id") != exclude]
+    agents = [str(t.get("id")) for t in live if t.get("type") == "subagent"]
+    return agents, len(live) - len(agents)
 
 if op == "turn_start":
     prompt = (d.get("prompt") or "").strip()
-    envelope["raw_task"] = prompt
+    envelope["raw_task"] = prompt[:2000]  # only the first ~40 chars are kept
     envelope["task_opaque"] = _is_system_prompt(prompt)
 elif op == "notify":
     # Claude Code's own default message text when the payload doesn't
     # carry one -- a Claude-specific default, so it's applied here rather
     # than in the tool-agnostic shared engine.
     envelope["notify_msg"] = d.get("message") or "Claude needs your input"
+    envelope["notify_kind"] = {"permission_prompt": "permission", "idle_prompt": "idle"}.get(d.get("notification_type"), "")
 elif op == "turn_end":
-    envelope["raw_last_msg"] = d.get("last_assistant_message") or ""
+    last_msg = d.get("last_assistant_message") or ""
+    # The envelope does travel in one variable; keep the start (msg) and the
+    # end (closing mark).
+    envelope["raw_last_msg"] = last_msg if len(last_msg) <= 20000 else last_msg[:2000] + "\n" + last_msg[-18000:]
+    agents, other = _running()
+    if agents is not None:
+        envelope["running_agents"], envelope["running_other"] = agents, other
+elif op == "touch":
+    envelope["tool_phase"] = "pre" if event == "PreToolUse" else "post"
+    envelope["tool_id"] = str(d.get("tool_use_id") or "")
+    envelope["in_subagent"] = bool(d.get("agent_id"))
+    if d.get("tool_name") == "AskUserQuestion":
+        try:
+            envelope["ask_user"] = d["tool_input"]["questions"][0]["question"]
+        except Exception:
+            envelope["ask_user"] = "Claude has a question"
+    elif d.get("tool_name") == "ExitPlanMode":
+        envelope["ask_user"] = "Plan ready for approval"
 elif op == "subagent_start":
     envelope["agent_id"] = str(d.get("agent_id") or "").strip()
 elif op == "subagent_stop":
     envelope["agent_id"] = str(d.get("agent_id") or "").strip()
     envelope["exit_reason"] = str(d.get("exit_reason") or "").strip().lower()
+    envelope["running_other"] = _running(envelope["agent_id"])[1]
 
 print(json.dumps(envelope))
 PY

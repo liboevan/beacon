@@ -9,7 +9,7 @@ this file and the code (`adapters/claude/hook.sh`, `adapters/claude/hook.ps1`,
 lives), `windows/beacon-widget/LampReducer.cs`,
 `windows/beacon-widget/MainWindow.cs`, `windows/beacon-widget/TrayIcon.cs`,
 `windows/beacon-widget/LampEffectsState.cs`,
-`windows/beacon-widget/BorderHealthState.cs`)
+`windows/beacon-widget/BorderHealthState.cs`, `windows/beacon-widget/Staleness.cs`)
 ever disagree, one of them is wrong — fix both. See also [`event-schema.en.md`](event-schema.en.md) for the exact
 per-session JSON contract these states are written into, [`config.en.md`](config.en.md)
 for every widget/hook config key, and the repo root [`README.en.md`](../README.en.md)
@@ -24,14 +24,17 @@ state* lights which lamp:
 
 | Lamp | Session state | Meaning |
 |------|---------------|---------|
-| 🔴 Red | `waiting` | Needs you — the turn ended and nothing is running, or a permission/input prompt fired |
+| 🔴 Red | `waiting` | Needs you — blocked on a specific answer (permission, question, decision; blinks), or the turn just ended with nothing running (solid) |
 | 🟡 Amber | `bg_done` | Background completion — the last subagent just finished after you'd already stopped watching that turn |
-| 🟢 Green | `working` | Busy — the main turn is in progress, or a subagent is still running |
+| 🟢 Green | `working` | Busy — the main turn is in progress, a background task is still running, or the reply said it is waiting on something |
+| (none) | `idle` | The reply said everything is done and the session is safe to close. Shown in the queue only |
 
-`waiting` → red, `bg_done` → amber, `working` → green. These three strings
-are the exact `state` values the hook writes and the only ones the widget's
-`LampReducer` recognizes — **hook and widget must agree on the literal
-strings**, that agreement is the whole contract between the two halves. The
+`waiting` → red, `bg_done` → amber, `working` → green, and `idle` lights
+nothing. These strings are the exact `state` values the hook writes — **hook
+and widget must agree on the literal strings**. The `reason` field qualifies
+the state (see below) and decides whether red blinks or stays solid. Each
+session's own state is listed row by row in the
+[attention queue](attention-queue.en.md). The
 state names themselves are independent of lamp color — `BeaconConfig`'s
 `colors.*` keys are named after the lamp they paint (`red`/`amber`/`green`/
 `off`), not the state that lights it; see "Widget rendering" below and the
@@ -39,116 +42,103 @@ key reference in [`config.en.md`](config.en.md).
 
 ## Per-session state machine (the hook's side)
 
-The hook (`adapters/claude/hook.sh` and, identically, `adapters/claude/hook.ps1`)
-tracks, per main session (keyed by `session_id`), two pieces of internal
-bookkeeping — never exposed to the widget directly, just used to decide what
-`state` to write:
+This section describes `adapters/claude/hook.sh` (WSL/Linux). The
+native-Windows `hook.ps1` implements an earlier set of rules; the differences
+are listed in [`event-schema.en.md`](event-schema.en.md) "Hook variant parity".
 
-- **`main_turn`**: `"working"` after `UserPromptSubmit`, `"ended"` after
-  `Stop`.
-- **Active subagent count**: `SubagentStart` adds an entry (keyed by
-  `agent_id`), `SubagentStop` removes it. The count is the size of that set.
+The hook keeps some private bookkeeping per main session (keyed by
+`session_id`), used only to decide what to write:
 
-The sid file's `state` field is always exactly one of `working` / `waiting` /
-`bg_done`, decided by this transition table:
+- **`main_turn`**: `"working"` after `UserPromptSubmit`, `"ended"` after `Stop`.
+- **Active subagent set**: `SubagentStart` adds an `agent_id`, `SubagentStop`
+  removes it. Every `Stop` resets the set from the payload's
+  `background_tasks`, so one missed event never skews the count for good.
+- **Open tool calls**: used to tell whether a permission prompt or a question
+  has been answered.
 
-| Event | New `state` | Notes |
-|-------|-------------|-------|
-| `UserPromptSubmit` | `working` | Always — clears any prior `waiting`/`bg_done`. Sets `main_turn = working`. |
-| `Stop` | `working` if active subagent count > 0, else `waiting` | Sets `main_turn = ended` first, then decides from the (now current) count. |
-| `Notification` | Unchanged if the sid file's current `state` is already `bg_done`; otherwise `waiting` if `main_turn == working` (**regardless** of active subagent count); otherwise (`main_turn == ended`) `working` if active subagent count > 0, else `waiting` | The `bg_done` guard comes first: an idle "waiting for input" notification must never demote a background-completion signal back to red (see "`bg_done` persists through idle notifications" below). Next, the `main_turn == working` check: a genuine mid-turn input/permission request is always red, even if a background subagent happens to be running — the subagent isn't what the user needs to look at. Only when `main_turn == ended` (an idle "waiting for input" nudge firing after the turn already finished, not a real mid-turn ask) does the count matter, mirroring `Stop`'s own check — a subagent still running there means the work is still in progress (green), not a false "needs you" (red). Does **not** touch `main_turn`/count, only observes them. |
-| `SubagentStart` | `working` | Count increments; state is `working` regardless of `main_turn`. |
-| `SubagentStop` | `bg_done` if count reaches 0 **and** `main_turn == ended`, else `working` | Count decrements first, then decide. `exit_reason == "error"` is, for now, treated identically to a normal completion (`bg_done`) — see "Possible future enhancements" below. |
+| Event | New `state` / `reason` |
+|-------|-------------|
+| `UserPromptSubmit` | `working`, `reason` cleared. |
+| `Stop` | See "How the end of a turn is judged" below. |
+| `Notification` of type `permission_prompt` | `waiting` / `permission`, whatever the main turn or background subagents are doing. A record already on `question` is left alone, keeping the question's text. |
+| `Notification` of type `idle_prompt` | A nudge only; it never overrides a conclusion already reached: `idle`, `bg_done`, `waiting` with a `reason`, `working` / `pending` and `working` / `background` all stay as they are. If the turn never got its `Stop` (it was interrupted), the nudge writes `waiting` / `phase_done`. |
+| `PreToolUse` for `AskUserQuestion` or `ExitPlanMode` | `waiting` / `question`. |
+| Any other `PreToolUse` / `PostToolUse` | Refreshes `ts` only, or returns to `working` when a prompt has just been answered (below). |
+| `SubagentStart` | `working`, unless the session is waiting for you, which stays. |
+| `SubagentStop` | Nothing if that subagent's start was never seen. Nothing if the session is `waiting` or `idle`. Otherwise `bg_done` when the main turn has ended and no other background task runs, else `working`. |
+| `SessionEnd` | Deletes the record. |
 
-Outside of `Notification`, this still reduces to the same OR-based standing
-rule as before:
+### How the end of a turn is judged
 
-- **`working`** (green) if `main_turn == working` OR active count > 0.
-- **`waiting`** (red) if `main_turn == ended` AND count == 0 — your turn to
-  respond.
-- **`bg_done`** (amber) at the exact moment the *last* subagent finishes
-  (`SubagentStop` bringing count to 0) while `main_turn == ended` — a
-  background completion. Persists until the next `UserPromptSubmit` (→
-  `working`) or the session goes stale (widget-side cutoff, see below) —
-  an idle `Notification` firing in the meantime does **not** clear it (see
-  "Amber persists until new prompt or stale" below).
+`Stop` takes the first rule that holds. Rules 1, 2 and 4 read a **closing
+mark** in the reply:
 
-**`Notification` is the one deliberate exception** to that OR-based rule —
-it does not simply re-derive `working`/`waiting` from the standing rule
-above, it applies its own priority order:
+| Order | Condition | `state` / `reason` |
+|---|---|---|
+| 1 | The last line is neither mark of rules 2 and 4, and a line starts with `⚖️` (a decision section) | `waiting` / `decision` |
+| 2 | The last line starts with `⏳` | `working` / `pending` |
+| 3 | A background task is still running (subagent, shell, monitor) | `working` / `background` |
+| 4 | The last line ends with `🦀` | `idle` / `out` |
+| 5 | None of the above | `waiting` / `phase_done` |
 
-1. If the session is already `bg_done`, leave it unchanged (see "`bg_done`
-   persists through idle notifications" below) — never falls into either
-   case below.
-2. Else if `main_turn == working`, write `waiting` — **even though** the
-   standing rule above would say `working` (active count could well be
-   > 0). This is the deliberate override: a genuine mid-turn input/
-   permission request is always red, because the main turn itself is
-   blocked on the user right now, regardless of what a background subagent
-   happens to be doing at the same moment.
-3. Else (`main_turn == ended`) fall back to the standing rule's own count
-   check: `working` if active count > 0 (a subagent is still going, so this
-   is an idle nudge, not a real ask, and the work isn't done yet), else
-   `waiting` (genuinely idle, nothing running, your turn).
+A session that uses no marks only ever
+reaches rule 3 or 5.
 
-**Priority note**: "`bg_done` wins over `waiting` after a background
-completion" isn't a separate rule to implement — it falls out of event
-ordering. A `Stop` with count already at 0 writes `waiting`; if a subagent
-that was still finishing up then completes and drains the last active slot,
-that `SubagentStop` writes `bg_done`, overwriting the `waiting` that was
-there a moment ago.
+A long-lived background shell (a dev server, say) keeps an unmarked session on
+rule 3, so it shows green.
 
-## `reason`: qualifying *why* a session is `waiting`
+### When a prompt counts as answered
 
-A `waiting` (red) session can mean two genuinely different things — a
-mid-turn permission/input prompt the user must answer right now, or a
-routine "the turn just ended, your move" — and the sid file's `reason` field
-(see [`event-schema.en.md`](event-schema.en.md) "reason") distinguishes
-them, adapter-side, purely as a function of *which event wrote this
-`waiting`*:
+Claude Code sends no "the user approved" event, so the answer is inferred from
+the tool calls around it. The session returns to `working` when either holds:
 
-| Event that wrote `waiting` | `reason` |
-|------------------------------|----------|
-| `Notification` while `main_turn == working` (a genuine mid-turn ask) | `"permission"` |
-| `Stop` with active count == 0 (the turn just ended, nothing running) | `"phase_done"` |
-| `Notification` while `main_turn == ended` and count == 0 (an idle nudge after the turn already finished) | `"phase_done"` |
+- **Every** tool call that was open when the prompt appeared has finished. One
+  of several parallel calls finishing is not enough: it may not be the one
+  waiting for approval.
+- The main agent starts a new tool call (for example after a refusal). A
+  subagent's new call does not count.
 
-Every write that decides a non-`waiting` state (`working` or `bg_done` —
-`turn_start`, `subagent_start`, `subagent_stop`, and the `working` branches
-of `notify`/`turn_end`) clears `reason` back to `""` — it never carries over
-from a prior `waiting` record once the session leaves `waiting`. `touch`
-(the `PreToolUse`/`PostToolUse` keep-alive) leaves `reason` completely
-untouched, same as every other field it doesn't own, since it never changes
-`state` either. Both hook variants (`hook.sh`/`hook.ps1`) compute and write
-this identically.
+So after a slow command is approved, red stays lit until that command ends.
 
-**This is adapter-side only, as of this addition.** The 3-lamp model itself
-is unchanged — `reason` qualifies *which flavor* of red a `waiting` session
-is, it does not add a 4th lamp or change which lamp lights. The widget's own
-`LampReducer` does not yet read this field (a distinct hover-label or visual
-treatment for "permission" vs. "phase_done" red is a documented, plausible
-follow-up — see "Possible future enhancements" below — not implemented
-here).
+### Why a `SubagentStop` without a start is ignored
+
+Claude Code's internal helper agents send `SubagentStop` but no
+`SubagentStart`, mostly with an empty `agent_type`. Counting them as finished
+background work would turn a red lamp that had just come on to amber.
+
+## `reason`: qualifying a state
+
+| `state` | `reason` | Meaning |
+|---|---|---|
+| `waiting` | `permission` | A tool call needs your approval |
+| `waiting` | `question` | A question or a plan needs your answer |
+| `waiting` | `decision` | The reply closes with a `⚖️` decision section |
+| `waiting` | `phase_done` | The turn ended and declared nothing |
+| `working` | `pending` | The reply says it is waiting on something (`⏳`) |
+| `working` | `background` | The turn ended, a background task still runs |
+| `idle` | `out` | The reply says all is done (`🦀`) |
+| `working`, `bg_done` | `""` | Nothing to qualify |
+
+`permission`, `question` and `decision` are **urgent**
+(`SessionRecord.IsUrgent`): they wait for a specific answer. A `waiting` record
+with no `reason` (an older producer) is treated as urgent too.
 
 ## Effects (the widget's side)
 
 `windows/beacon-widget/LampReducer.cs` reduces every session file's `state`
 (plus config) into one `LampEffect` (`Off` / `Solid` / `Blink`) per lamp.
-Three lamps are **always present** — there is no per-session row and no
-count — each lamp only answers "is there ≥1 session currently in this
+Three lamps are **always present**; each lamp only answers "is there ≥1 session currently in this
 state", reduced across every `*.json` file in the sessions dir on every poll
 tick. Multiple sessions/states coexist naturally.
 
 | Lamp | Off | Solid | Blink |
 |------|-----|-------|-------|
-| Red | no session is `waiting` | — | ≥1 session is `waiting` (the summon signal) |
+| Red | no session is `waiting` | the only `waiting` sessions are `phase_done` | ≥1 session is urgent (permission, question, decision) |
 | Amber | no session is `bg_done` (or the only `bg_done` session(s) have gone stale) | ≥1 `bg_done` session is past its brief blink window, stays solid indefinitely from there | a `bg_done` session is within `done_blink_seconds` of the moment it entered `bg_done` |
 | Green | no session is `working` | ≥1 session is `working` — flat (`working_effect: "solid"`, default) or a slow breathing fade (`working_effect: "pulse"`) | — |
 
-**Note**: a `working` session's "off"/"expired" decision uses
-`working_max_minutes`, *not* `stale_minutes` -- see "State-aware staleness"
-below. Red/amber (`waiting`/`bg_done`) are unaffected and still use
-`stale_minutes`/`drop_minutes`.
+**Note**: how long each state stays lit differs; see "State-aware staleness"
+below.
 
 `working_effect: "pulse"` is a floating-widget-only rendering choice (the
 lamp's Off/Solid *state* from the table above is unchanged either way). The
@@ -156,8 +146,8 @@ tray icon's mini-lamp always renders green as flat solid/off, regardless of
 `working_effect` — animating a systray icon at that size isn't worth the
 redraw churn.
 
-- **Red clears on input**: as soon as you respond, the next
-  `UserPromptSubmit` writes `working`, which drops that session out of the
+- **Red clears on your answer**: your next prompt, or the approved tool call
+  finishing, writes `working`, which drops that session out of the
   red pool on the widget's next poll tick.
 - **Any lamp clears on session close**: `SessionEnd` (see
   [`event-schema.en.md`](event-schema.en.md) "SessionEnd — deleting the sid
@@ -170,29 +160,35 @@ redraw churn.
   `bg_done` session stays solid until it either leaves `bg_done` (a fresh
   `UserPromptSubmit` flips it to `working`) or goes stale (`stale_minutes`,
   stops counting toward any lamp) or is dropped (`drop_minutes`, file
-  deleted). So a completion you were away for never silently disappears.
+  deleted). Once dark, a session whose process is alive still has its
+  row in the [attention queue](attention-queue.en.md).
   Notably, this includes Claude Code's own idle "waiting for input"
   `Notification`, which fires ~60s into a genuinely idle turn — without the
   hook's `bg_done`-current-state guard (see the transition table above),
   that notification would silently demote amber back to red the moment it
   fired after a background completion; the hook now leaves the sid file
   untouched in that case instead.
-- **Green while subagents run**: `SubagentStart` always yields `working`
-  regardless of whether the main turn has already ended — so a background
+- **Green while subagents run**: `SubagentStart` yields `working`
+  whether or not the main turn has ended, unless the session is waiting for you — so a background
   agent still chugging away after you've stopped watching keeps the green
   lamp lit, not amber, until it actually finishes.
 - **Amber on background completion**: the moment the *last* running
-  subagent finishes while the main turn has already ended, that session
+  subagent finishes while the main turn has already ended, with no other
+  background task left and the session neither waiting for you nor `idle`, it
   flips straight to `bg_done` (amber) — the "I stepped away and it's done
   now" signal.
 
 **One-line context label**: the highest-priority triggering session's
-`who — task` (state priority `waiting` > `bg_done` > `working`, i.e. red >
-amber > green), so you know which terminal to go to when summoned, e.g.
+`name — task` (`who` when it has no `name`; state priority `waiting` >
+`bg_done` > `working`, with an urgent `waiting` ahead of `phase_done`), so you know which terminal to go to when summoned, e.g.
 `nikita #a1b2 — traffic-light widget`. Truncated to ~60 chars. Empty
 (`Beacon — idle`) when nothing is active. The floating widget shows just the
 3 lamps by default — no inline text, so it stays compact — and reveals this
 label as a hover tooltip instead of a permanent label.
+
+The hover tip shows the session's name, what it wants and how many sessions are
+open, plus the host name when the session is on another machine. The tray icon uses
+the system's one-line tooltip.
 
 **Debounce**: every lamp's *displayed* effect only changes after the newly
 computed value has been the latest observed value continuously for
@@ -221,25 +217,28 @@ its `ts` past `stale_minutes` (lamp stops counting, goes dark) and then
 wrong -- even though the session is genuinely, actively still running. Its
 real terminator is the hook's `Stop` event, never a timeout.
 
-**The fix**: `working` no longer uses the short `stale_minutes`/
-`drop_minutes` cutoffs to decide "still active"/"drop the file" -- it uses
-its own separate, much more generous safety cap, `working_max_minutes`
-(default 720 minutes = 12h; 0 = never expires). `waiting` and `bg_done` are
-unaffected -- they're awaiting-Evan states, so if genuinely abandoned they
-should still clear on the original short cutoffs. This distinction lives in
-one place, `windows/beacon-widget/Staleness.cs`, shared by all three
-consumers: `SessionStore.Load` (the local-dir "delete the file" decision),
-`SessionStore.FilterFresh` (the HTTP multi-source path, filter-only, never
-deletes), and `LampReducer.Reduce` (the "counts toward a lamp" activeness
-decision) -- one shared cutoff decision, so it's never state-aware in one
-place and not another. Both local-dir mode and HTTP multi-source consumer
-mode go through this same `Staleness` logic.
+**The rules** live in one place, `windows/beacon-widget/Staleness.cs`, shared by
+`SessionStore` and `LampReducer`, and by local-dir and HTTP mode alike:
+
+| Session | Lamp goes dark after | Leaves the widget (queue included) after |
+|---|---|---|
+| `working` | `working_max_minutes` (default 720; 0 = never) | the same; never while `alive` |
+| urgent `waiting`, `alive` | never, until you answer | the session closes |
+| other `waiting` / `bg_done`, `alive` | `stale_minutes` | the session closes |
+| `waiting` / `bg_done` / `idle`, not `alive` | `stale_minutes` (`idle` lights nothing) | `drop_minutes` |
+
+`alive` is added by `beacon-serve` once it has verified the process (see
+[`serve.en.md`](serve.en.md) "Pid-liveness reaper"). **File mode has no
+`alive`**, so a red lamp waiting for you still goes dark after `stale_minutes`
+there.
+
+`phase_done` goes dark even while alive because every open session ends up in
+that state; keeping them all lit would leave no signal.
 
 **The producer-side companion fix (keep-alive)**: widening the cutoff alone
 isn't enough -- see `adapters/claude/README.md` "Keep-alive": Claude Code's
 `PreToolUse`/`PostToolUse` events are now also bound to the shared engine's
-`touch` op, re-stamping `ts` before and after every tool call (touching
-`ts` only, never changing `state`). A turn that's genuinely busy calling
+`touch` op, re-stamping `ts` before and after every tool call. A turn that's genuinely busy calling
 tools stays fresh on its own, without ever needing the `working_max_minutes`
 safety net -- that cap only ever matters when the hook has genuinely crashed
 or `Stop` never fired at all.
@@ -250,7 +249,7 @@ proc state `T`) or killed (`kill -9`) never gets to fire `SessionEnd`, so it
 would otherwise sit at `working` (green) for the full `working_max_minutes`
 window even though nothing is actually running. `serve/beacon_serve.py`
 catches this immediately instead of waiting on that safety net: it filters a
-`working` record out of the `/sessions` response the moment its owning
+record, whatever its state, out of the `/sessions` response the moment its owning
 process is found to be dead, a zombie, stopped/suspended, or reused by an
 unrelated process (via `pid`/`pid_start`, written by `hook.sh` on
 Linux/WSL — see [`event-schema.en.md`](event-schema.en.md) "pid"/"pid_start"
@@ -309,25 +308,18 @@ lights — which is exactly the case Evan asked for.
 
 ### Red-escalation
 
-A `waiting` (red) session left unattended past `red_escalate_minutes`
+An urgent `waiting` session (permission, question, decision; not `phase_done`)
+left unattended past `red_escalate_minutes`
 (default `5`; `0` = disabled) gets its blink escalated one step — brighter
 and more attention-grabbing (`BeaconConfig.Brighten`, scaling the red lamp's
 lit color toward white) — rather than escalating forever into something
 obnoxious: **one step only**, then it stays there.
 
-The elapsed-time basis is deliberately **not** the record's own `ts`, but
-the widget's own "first observed this session as `waiting`" clock. Why: the
-shared engine's (`adapters/_lib/beacon_adapter_engine.py`, which
-`adapters/claude/hook.sh`/`hook.ps1` both ultimately call into) `write_sid()`
-unconditionally re-stamps `ts` to the current time on EVERY write — including
-an idle `Notification` that
-re-affirms "still waiting" without changing state. Basing the elapsed time
-directly on `ts` would let that kind of repeat re-affirmation keep resetting
-the clock, so a session might never actually escalate. The widget instead
-tracks, per `(host, sid)`, the first time it observed that session in
-`waiting`; that record is cleared the moment the session leaves `waiting`
-(see `LampEffectsState.PruneMissing`), so the next time it waits again is a
-fresh clock, not a resumed one.
+The clock is **not** the record's `ts`: every write re-stamps `ts`, keep-alives
+included, so a session with activity around it might never escalate. The widget
+instead tracks, per `(host, sid)`, when it first saw the session urgent. That entry
+is cleared once the session is no longer urgent (answered, or `phase_done`; see
+`LampEffectsState.PruneMissing`), so the next wait starts a fresh clock.
 
 - Config: `red_escalate_minutes` (default `5`; `0` = disabled).
 - Applies to **both the floating widget and both tray styles** — it's just
@@ -713,14 +705,17 @@ the full worked example with `--selftest-pin`.
 
 ## Settings menu
 
-Right-click the floating widget **or** the tray icon for the same menu, and
-it opens at wherever you clicked — the widget's own position, or the
-tray/cursor position, never a fixed screen corner:
+**Left-click** the floating widget or the tray icon to open the
+[attention queue](attention-queue.en.md); dragging the widget still moves it.
+**Right-click** opens the settings menu where you clicked. Menu and queue share
+one dark, rounded style (`MenuTheme.cs`):
 
+- **Lamp guide** — opens the queue window with the lamp guide unfolded
 - **Mode** — Floating / Tray / Both (radio-style; switches live, persists to `config.json`)
 - **Tray Style** — Combined / Separate (radio-style; only takes visible effect while Mode is Tray or Both, but always settable ahead of switching into one of those — switches live, persists to `config.json`; see "Tray style: combined / separate" above)
 - **Size** — `1x (default)` / `2x` / `5x` / `10x` (radio-style; the floating widget's size multiplier, applied instantly and persisted to `config.json` as `scale`). Floating-widget-only — tray icons are OS-sized and unaffected. A hand-edited non-preset `scale` adds one extra checked entry, `3.5x (custom)`, below the presets instead of checking one of them; see "Widget size (scale)" above
 - **Sources** (v2 Phase 2 — see [`architecture-v2.en.md`](architecture-v2.en.md) "Widget: multi-source consumer") — one checkable item per configured `sources` entry, labeled by its `name` (falling back to its `url` if unnamed); unchecking pauses that source (e.g. the office PC when away) without deleting its config entry — a disabled source is never polled at all (zero requests), takes effect on the very next poll tick, and persists to `config.json`. Reads "No sources configured" (disabled placeholder) when the list is empty. Each item's label is also prefixed every poll tick with a per-source health glyph + last-success age (v2 wrap-up Pass C — see "Widget border health" above): `✓` reachable, `⏱` timing out, `✗` down; a disabled entry gets no glyph
+- **Language · 语言** — Follow Windows / 中文 / English (switches live, persists to `config.json` as `language`); covers the menu, the queue, the hover tip and the lamp guide
 - **Open config…** — opens `config.json` in the OS default editor (writes the full commented template — see [`config.en.md`](config.en.md) — first if it doesn't exist yet)
 - **Reload config** — re-reads `config.json` and applies it immediately (poll/blink intervals, debounce, colors, dock corner, stale/drop minutes, mode, tray style, scale, working effect, background opacity, border thickness/color, off style, the 4 toggles from "Lamp effects" above: `green_pulse_on_update`, `entry_pulse`, `red_escalate_minutes`, `idle_heartbeat`, plus the border-health keys from "Widget border health" above: `border_health_enabled`, `border_health_debounce_failures`, `border_degraded_color`, `border_blackout_color`) without restarting the widget
 - **Quit**
@@ -739,10 +734,11 @@ tray/cursor position, never a fixed screen corner:
   `bg_done`→amber, `working`→green), and `BeaconConfig`'s `colors.*` keys
   are named after the lamp (`red`/`amber`/`green`/`off`), not the state, so
   restyling a lamp's color never implies restyling what triggers it.
-- **Compact by default, context on hover.** The floating widget shows just
+- **Compact by default, context on hover or click.** The floating widget shows just
   the 3 lamps, sized to the lamp row's own measured content — no inline
-  label, so the window never has to widen. The one-line `who — task`
-  context is a native WPF `ToolTip` instead, one hover away.
+  label, so the window never has to widen. The one-line `name — task`
+  context is a native WPF `ToolTip`; every session is in the queue, one click
+  away.
 - **Window is sized explicitly, not via `SizeToContent`.** On this exact
   window flavor (`WindowStyle.None` + `AllowsTransparency=true`, PerMonitorV2
   DPI-aware), WPF's `SizeToContent.WidthAndHeight` produces a window
@@ -823,18 +819,14 @@ tray/cursor position, never a fixed screen corner:
   three separate "dim" colors in `config.json` — so a custom `colors.*`
   palette (see [`config.en.md`](config.en.md)) automatically gets matching
   tinted off-states for free, with nothing extra to keep in sync.
-- **Three states (`working`/`waiting`/`bg_done`) rather than two.** Tracking
-  an active-subagent count per main session lets the hook distinguish "the
-  main turn ended and nothing is running" (`waiting`, red) from "a subagent
-  is still going" (`working`, green) or "the last subagent just finished
-  while you were away" (`bg_done`, amber). `Notification` combines this
-  count with `main_turn`: a genuine mid-turn input/permission request
-  (`main_turn == working`) is always `waiting` (red), regardless of the
-  count — the main turn itself is blocked on the user, not the subagent.
-  Only once `main_turn` has already `ended` does the count decide between
-  "an idle nudge while a subagent is still chugging away" (stays `working`,
-  not a false red) and "genuinely idle, your turn" (`waiting`). See the
-  state machine above for the full spec.
+- **Background completion is its own state.** Keeping `bg_done` (amber) apart
+  from `waiting` (red) means a background task that finished while you were away
+  does not look like someone waiting for you.
+- **Blinking is kept for things that need an answer.** A turn that simply ended
+  also lights red, but solid; only a permission, question or decision blinks and
+  escalates. If both blinked, blinking would tell you nothing.
+- **`idle` lights nothing.** A session that declared everything done needs no
+  attention; the queue lists it as safe to close.
 - **Widget remembers where you dragged it.** The floating widget persists
   its dragged position to `config.json` (`window_x`/`window_y`) on drag-end
   and restores it on next launch — see "Window position" in
@@ -884,7 +876,7 @@ And the simpler no-subagent path:
 | # | Event | `main_turn` | active count | `state` written | Lamp lit |
 |---|-------|-------------|---------------|------------------|----------|
 | 1 | `UserPromptSubmit` | working | 0 | `working` | Green |
-| 2 | `Stop` | ended | 0 | `waiting` | Red |
+| 2 | `Stop` (no closing mark) | ended | 0 | `waiting` / `phase_done` | Red (solid) |
 | 3 | `UserPromptSubmit` (you respond) | working | 0 | `working` | Green (clears red) |
 
 And a mid-turn permission prompt:
@@ -892,8 +884,9 @@ And a mid-turn permission prompt:
 | # | Event | `main_turn` | active count | `state` written | Lamp lit |
 |---|-------|-------------|---------------|------------------|----------|
 | 1 | `UserPromptSubmit` | working | 0 | `working` | Green |
-| 2 | `Notification` (permission needed) | working | 0 | `waiting` | Red |
-| 3 | `Stop` (turn eventually ends) | ended | 0 | `waiting` | Red (unchanged) |
+| 2 | `Notification` (permission needed) | working | 0 | `waiting` / `permission` | Red (blinking) |
+| 3 | `PostToolUse` (the approved call finishes) | working | 0 | `working` | Green |
+| 4 | `Stop` (turn ends, no closing mark) | ended | 0 | `waiting` / `phase_done` | Red (solid) |
 
 And a genuine mid-turn permission request while a subagent is still running
 (the fix this section documents — this must show red: the main turn itself
@@ -904,9 +897,10 @@ happens to be doing at the same moment):
 |---|-------|-------------|---------------|------------------|----------|
 | 1 | `UserPromptSubmit` | working | 0 | `working` | Green |
 | 2 | `SubagentStart` | working | 1 | `working` | Green |
-| 3 | `Notification` (permission needed, subagent still running) | working | 1 | `waiting` | Red — `main_turn == working` wins over the subagent count |
-| 4 | `SubagentStop` (subagent finishes) | working | 0 | `working` | Green |
-| 5 | `Stop` (turn eventually ends) | ended | 0 | `waiting` | Red (unchanged) |
+| 3 | `Notification` (permission needed, subagent still running) | working | 1 | `waiting` / `permission` | Red (blinking) |
+| 4 | `SubagentStop` (subagent finishes) | working | 0 | unchanged | Red (still blocked on you; a finished subagent does not change that) |
+| 5 | `PostToolUse` (the approved call finishes) | working | 0 | `working` | Green |
+| 6 | `Stop` (turn ends, no closing mark) | ended | 0 | `waiting` / `phase_done` | Red (solid) |
 
 And an idle "waiting for input" nudge firing *after* the turn already ended,
 while a subagent is still running (the earlier false-positive fix stays
@@ -920,7 +914,7 @@ a genuine mid-turn ask and background work is still genuinely in progress):
 | 3 | `Stop` (main turn ends, subagent still running) | ended | 1 | `working` | Green |
 | 4 | `Notification` (idle, subagent still running) | ended | 1 | `working` | Green (stays lit — **not** red) |
 | 5 | `SubagentStop` (subagent finishes) | ended | 0 | `bg_done` | Amber |
-| 6 | `Notification` (idle, nothing running now) | ended | 0 | `waiting` | Red |
+| 6 | `Notification` (idle, nothing running now) | ended | 0 | unchanged | Amber (an idle nudge never clears it) |
 
 ## Possible future enhancements
 
@@ -929,10 +923,3 @@ a genuine mid-turn ask and background work is still genuinely in progress):
   distinct signal for a failed background subagent (e.g. a dedicated
   red/waiting condition) is a plausible future addition, not implemented
   here.
-- **Widget consumption of `reason`**: the sid file's `reason` field (see
-  "`reason`: qualifying *why* a session is `waiting`" above) is written by
-  both hook variants but not yet read by `LampReducer` — a distinct hover
-  label ("needs a permission" vs. "your turn") or a subtly different red
-  effect for the two flavors of `waiting` is a plausible future addition,
-  not implemented here.
-</content>

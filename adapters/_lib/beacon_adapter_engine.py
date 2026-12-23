@@ -25,7 +25,7 @@ suspenders, not the only safety net.
 Prints "TITLE<TAB>BODY" on stdout when a toast should fire; prints nothing
 when it shouldn't.
 """
-import sys, json, os, time, fcntl
+import sys, json, os, re, time, fcntl
 
 
 def eprint(*a):
@@ -109,7 +109,7 @@ def load_existing():
         return {}
 
 
-def write_sid(state, task=None, msg=None, identity=True, reason=None):
+def write_sid(state, task=None, msg=None, identity=True, reason=None, ask=None):
     # identity=True is AUTHORITATIVE for who/cwd -- it (re)writes them from
     # this event. Only turn_start (a real user prompt, carrying the session's
     # agent_type + cwd) is authoritative; every other op passes identity=False.
@@ -127,9 +127,8 @@ def write_sid(state, task=None, msg=None, identity=True, reason=None):
     #     one of these is the FIRST event a session ever sees (no turn_start
     #     yet), setdefault still seeds who/cwd from it as a best-effort.
     #
-    # `reason` qualifies a `waiting` record only (see docs/event-schema.md
-    # "reason"): "permission" (mid-turn ask) or "phase_done" (turn/idle
-    # nudge, nothing running). reason=None means "leave whatever's already on
+    # `reason` qualifies the state; values in docs/lamp-semantics.en.md
+    # "`reason`: qualifying a state". reason=None means "leave whatever's already on
     # file alone" (used by `touch`, which never changes state either) --
     # every op that actually decides a state passes reason explicitly (""
     # to clear it for a non-waiting state, same convention as task/msg).
@@ -159,6 +158,20 @@ def write_sid(state, task=None, msg=None, identity=True, reason=None):
             pass
     if "session_pid_start" in env:
         rec["pid_start"] = str(env["session_pid_start"])
+    # Attention-queue fields: how the widget names a row and jumps to its
+    # terminal pane. Additive-only, same rule as pid above.
+    for key in ("name", "zellij_session", "zellij_pane", "distro"):
+        if env.get(key):
+            rec[key] = str(env[key])[:80]
+    # `since` marks when this state/reason was entered. `ts` cannot serve: it
+    # moves on every keep-alive.
+    new_reason = reason if reason is not None else rec.get("reason", "")
+    if rec.get("state") != state or rec.get("reason", "") != new_reason or "since" not in rec:
+        rec["since"] = int(time.time())
+    if ask is not None:
+        rec["ask"] = snip(ask, 200)
+    else:
+        rec.setdefault("ask", "")
     if identity:
         rec["who"] = who
         rec["cwd"] = cwd
@@ -180,7 +193,7 @@ def write_sid(state, task=None, msg=None, identity=True, reason=None):
     elif "reason" not in rec:
         rec["reason"] = ""
     try:
-        tmp = sid_file + ".tmp"
+        tmp = f"{sid_file}.{os.getpid()}.tmp"  # per process: hooks of parallel tool calls overlap
         with open(tmp, "w") as f:
             json.dump(rec, f)
         os.replace(tmp, sid_file)  # atomic on same filesystem -- safe against the widget's poll
@@ -211,7 +224,7 @@ def _agent_state_paths(s):
 
 
 def _load_agent_state(path):
-    default = {"main_turn": "ended", "agents": [], "anon": 0}
+    default = {"main_turn": "ended", "agents": [], "anon": 0, "tools": [], "blocked": []}
     if not path or not os.path.exists(path):
         return default
     try:
@@ -222,8 +235,9 @@ def _load_agent_state(path):
         st.setdefault("main_turn", "ended")
         st.setdefault("agents", [])
         st.setdefault("anon", 0)
-        if not isinstance(st["agents"], list):
-            st["agents"] = []
+        for key in ("agents", "tools", "blocked"):
+            if not isinstance(st.get(key), list):
+                st[key] = []
         if not isinstance(st["anon"], int) or st["anon"] < 0:
             st["anon"] = 0
         return st
@@ -279,6 +293,96 @@ def _count(st):
     return len(st.get("agents", [])) + max(0, int(st.get("anon", 0) or 0))
 
 
+# --- closing marks ------------------------------------------------------------
+# An assistant may close a reply with a state mark, which says more than "the
+# turn ended": a decision section, a "still waiting on something" line, or an
+# "all done" line. Returns (kind, text), kind in decision|pending|out|"".
+_DECISION = re.compile(r"^[\s#>*]*\u2696\ufe0f?")
+
+
+def closing_mark(text):
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return "", ""
+    last = lines[-1].strip("*_ ")
+    if last.startswith("\u23f3"):
+        parts = last.split("\u00b7")
+        return "pending", parts[1].strip() if len(parts) > 1 else ""
+    if last.endswith("\U0001f980"):
+        return "out", ""
+    for i in range(len(lines) - 1, -1, -1):
+        if _DECISION.match(lines[i]):
+            body = " ".join(re.sub(r"^([-*\u2022]|\d+[.)])\s+", "", ln) for ln in lines[i + 1:])
+            return "decision", re.sub(r"\*\*|`", "", body)
+    return "", ""
+
+
+# --- garbage collection -------------------------------------------------------
+# A session killed without a SessionEnd leaves its files behind. At most once
+# an hour, from turn_start: delete this host's records whose process is gone
+# and which nothing touched for a day (a week when no pid was ever recorded),
+# plus bookkeeping with no record left.
+def _pid_gone(rec):
+    try:
+        with open(f"/proc/{int(rec['pid'])}/stat") as f:
+            after = f.read().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return True
+    return bool(rec.get("pid_start")) and str(rec["pid_start"]) != after[19]
+
+
+def collect_garbage():
+    if not sessions_dir or not state_dir_env or not os.path.isdir("/proc/self"):
+        return
+    now = time.time()
+    marker = os.path.join(state_dir_env, "gc.stamp")
+    try:
+        if os.path.exists(marker) and now - os.path.getmtime(marker) < 3600:
+            return
+        with open(marker, "w"):
+            pass
+        for name in os.listdir(sessions_dir):
+            path = os.path.join(sessions_dir, name)
+            try:
+                age = now - os.path.getmtime(path)
+                if name.endswith(".tmp"):
+                    if age > 3600:
+                        os.remove(path)
+                    continue
+                if not name.endswith(".json") or age < 86400:
+                    continue
+                with open(path) as f:
+                    rec = json.load(f)
+                if rec.get("host") != os.environ.get("BEACON_HOST_NAME"):
+                    continue
+                if _pid_gone(rec) if rec.get("pid") else age > 7 * 86400:
+                    os.remove(path)
+            except Exception:
+                continue
+        for name in os.listdir(agents_dir) if os.path.isdir(agents_dir) else []:
+            path = os.path.join(agents_dir, name)
+            sid_of = name.split(".", 1)[0]
+            try:
+                if now - os.path.getmtime(path) > 86400 and not os.path.exists(
+                        os.path.join(sessions_dir, sid_of + ".json")):
+                    os.remove(path)
+            except Exception:
+                continue
+    except Exception as e:
+        eprint("beacon: gc failed:", e)
+
+
+# Parallel tool calls run hooks side by side, and each op is a read-modify-write
+# of the record: without this lock a keep-alive could write "working" back over
+# a permission prompt. Held until the process exits.
+try:
+    if agents_dir:
+        os.makedirs(agents_dir, exist_ok=True)
+        _record_lock = os.open(os.path.join(agents_dir, f"{sid or 'default'}.rec.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(_record_lock, fcntl.LOCK_EX)
+except Exception as e:
+    eprint("beacon: record lock failed:", e)
+
 # ---------------------------------------------------------------------------
 # op dispatch -- the 7 generic lifecycle points every adapter maps its own
 # tool's events onto. See adapters/TEMPLATE.md for the full contract.
@@ -295,10 +399,12 @@ if op == "turn_start":
 
     def _mark_working(st):
         st["main_turn"] = "working"
+        st["tools"], st["blocked"] = [], []
         return st
     with_agent_state(sid, _mark_working)
 
-    write_sid("working", task=task, msg="", reason="")
+    write_sid("working", task=task, msg="", reason="", ask="")
+    collect_garbage()
     # turn_start never toasts
     sys.exit(0)
 
@@ -309,6 +415,26 @@ if op == "notify":
     # notifications rule this implements.
     msg = env.get("notify_msg") or ""
     existing = load_existing()
+    # notify_kind (optional): "permission" is a real block whoever raised it
+    # (a background subagent included); "idle" is only a nudge, so it never
+    # overrides what the turn's own ending already established.
+    kind = env.get("notify_kind") or ""
+    if kind == "permission":
+        def _block(st):
+            st["blocked"] = list(st["tools"])
+            return st
+        with_agent_state(sid, _block)
+        if existing.get("reason") != "question":  # keep the question's own text
+            write_sid("waiting", identity=False, reason="permission", ask=msg)
+        if toast_level in ("red", "all"):
+            emit(f"⏳ {who} — input needed", msg)
+        sys.exit(0)
+    if existing.get("state") == "idle" or existing.get("reason") in ("pending", "background"):
+        sys.exit(0)
+    if existing.get("state") == "waiting" and existing.get("reason"):
+        if toast_level in ("red", "all"):
+            emit(f"⏳ {who} — input needed", existing.get("ask") or msg)
+        sys.exit(0)
     if existing.get("state") == "bg_done":
         if toast_level in ("red", "all"):
             emit(f"⏳ {who} — input needed", msg)
@@ -319,7 +445,11 @@ if op == "notify":
     st = _load_agent_state(state_path)
     count = _count(st)
     main_turn = st.get("main_turn", "ended")
-    if main_turn == "working":
+    if kind == "idle" and main_turn == "working":
+        # Idle inside an open turn: it was interrupted, so no turn_end came.
+        # It is the user's move, but nothing specific is being asked.
+        new_state, new_reason = "waiting", "phase_done"
+    elif main_turn == "working":
         # Genuine mid-turn ask -- always red, regardless of subagent count.
         new_state = "waiting"
         new_reason = "permission"
@@ -338,17 +468,33 @@ if op == "turn_end":
     raw_last_msg = env.get("raw_last_msg") or ""
     last = snip(raw_last_msg)
 
+    # running_agents/running_other (optional): the tool's own list of what is
+    # still running. It replaces the start/stop bookkeeping, which drifts when
+    # an event is missed.
+    running = env.get("running_agents")
+
     def _mark_ended(st):
         st["main_turn"] = "ended"
+        st["tools"], st["blocked"] = [], []
+        if isinstance(running, list):
+            st["agents"], st["anon"] = [str(a) for a in running], 0
         return st
     st = with_agent_state(sid, _mark_ended)
-    count = _count(st)
+    count = _count(st) + int(env.get("running_other") or 0)
 
-    new_state = "working" if count > 0 else "waiting"
-    # Stop with nothing left running is the "phase_done" red -- the turn
-    # itself just ended, not a mid-turn permission ask.
-    new_reason = "phase_done" if new_state == "waiting" else ""
-    write_sid(new_state, msg=last, identity=False, reason=new_reason)  # keep existing task + who/cwd
+    mark, ask = closing_mark(raw_last_msg)
+    if mark == "decision":
+        new_state, new_reason = "waiting", "decision"
+    elif mark == "pending":
+        new_state, new_reason = "working", "pending"
+    elif count > 0:
+        new_state, new_reason = "working", "background"
+    elif mark == "out":
+        new_state, new_reason = "idle", "out"
+    else:
+        # The turn just ended with nothing running and no mark.
+        new_state, new_reason = "waiting", "phase_done"
+    write_sid(new_state, msg=last, identity=False, reason=new_reason, ask=ask)  # keep existing task + who/cwd
     if toast_level == "all":
         emit(f"✅ {who} — done", last or "Task finished")
     sys.exit(0)
@@ -365,8 +511,10 @@ if op == "subagent_start":
         return st
     with_agent_state(sid, _add)
 
-    # count is now >=1 by construction -- state stays/becomes working.
-    write_sid("working", identity=False, reason="")
+    # count is now >=1 by construction -- state stays/becomes working, unless
+    # the session is blocked on the user, which outranks background work.
+    if load_existing().get("state") != "waiting":
+        write_sid("working", identity=False)
     sys.exit(0)
 
 if op == "subagent_stop":
@@ -377,24 +525,29 @@ if op == "subagent_stop":
     # enhancement, intentionally not implemented here.
     exit_reason = str(env.get("exit_reason") or "").strip().lower()  # noqa: F841
 
+    known = []
+
     def _remove(st):
         if agent_id and agent_id in st["agents"]:
             st["agents"].remove(agent_id)
-        elif st.get("anon", 0) and int(st["anon"]) > 0:
-            # No agent_id on this event, or an unrecognized/already-removed
-            # id (e.g. adapter was only just wired mid-session) --
-            # best-effort: consume one anonymous slot rather than go
-            # negative.
+            known.append(True)
+        elif int(st.get("anon", 0) or 0) > 0:
+            # Matches a start that carried no id: consume one anonymous slot.
             st["anon"] = int(st["anon"]) - 1
+            known.append(True)
         return st
     st = with_agent_state(sid, _remove)
-    count = _count(st)
-    main_turn = st.get("main_turn", "ended")
-
-    if count == 0 and main_turn == "ended":
+    if not known:
+        # A stop whose start was never seen (tool-internal helper agents emit
+        # these). It is not the user's background work, so it decides nothing.
+        sys.exit(0)
+    if load_existing().get("state") in ("waiting", "idle"):
+        sys.exit(0)  # blocked on the user, or closed: a finished helper changes neither
+    count = _count(st) + int(env.get("running_other") or 0)
+    if count == 0 and st.get("main_turn", "ended") == "ended":
         write_sid("bg_done", identity=False, reason="")
     else:
-        write_sid("working", identity=False, reason="")
+        write_sid("working", identity=False)
     sys.exit(0)
 
 if op == "touch":
@@ -409,9 +562,44 @@ if op == "touch":
     # session file exists yet (e.g. this event somehow arrives before
     # turn_start ever wrote one), there is nothing to keep alive, so this is
     # a silent no-op rather than inventing a state turn_start never set.
+    #
+    # One exception to "never changes state": answering a permission prompt or
+    # a question fires no event of its own, so the tool calls around it are the
+    # only evidence. tool_phase/tool_id/ask_user (optional) carry them. The
+    # block lifts when every call that was open at the prompt has finished, or
+    # when the main agent goes on to a new call (it cannot while blocked).
     existing = load_existing()
     existing_state = existing.get("state")
     if not existing_state:
+        sys.exit(0)
+    phase, tool_id = env.get("tool_phase") or "", str(env.get("tool_id") or "")
+    blocked = existing_state == "waiting" and existing.get("reason") in ("permission", "question")
+    lifted = []
+
+    def _track(st):
+        if phase == "pre":
+            if blocked and not env.get("in_subagent") and tool_id not in st["blocked"]:
+                lifted.append(True)
+                st["blocked"] = []
+            if tool_id not in st["tools"]:
+                st["tools"] = (st["tools"] + [tool_id])[-64:]
+            if env.get("ask_user"):
+                st["blocked"] = [tool_id]
+        elif phase == "post":
+            if tool_id in st["tools"]:
+                st["tools"].remove(tool_id)
+            if tool_id in st["blocked"]:
+                st["blocked"].remove(tool_id)
+                if blocked and not st["blocked"]:
+                    lifted.append(True)
+        return st
+    if phase and tool_id:
+        with_agent_state(sid, _track)
+    if phase == "pre" and env.get("ask_user"):
+        write_sid("waiting", identity=False, reason="question", ask=env["ask_user"])
+        sys.exit(0)
+    if lifted:
+        write_sid("working", identity=False, reason="", ask="")
         sys.exit(0)
     write_sid(existing_state, identity=False)  # task=None/msg=None (default) -> preserve both; only ts moves
     # touch never toasts
@@ -443,10 +631,11 @@ if op == "session_end":
             os.remove(state_path)
         except Exception:
             pass
-        try:
-            os.remove(lock_path)
-        except Exception:
-            pass
+        for path in (lock_path, os.path.join(agents_dir, f"{sid or 'default'}.rec.lock")):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
     sys.exit(0)
 
 # Unknown/unmapped op -- silently ignored (never-raise contract).

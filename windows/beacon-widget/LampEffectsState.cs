@@ -44,17 +44,11 @@ public sealed class LampEffectsState
     // "must not fire on first sight" contract.
     private readonly Dictionary<(string Host, string Sid), long> _lastTs = new();
 
-    // (host, sid) -> the DateTimeOffset this session was FIRST observed in
-    // "waiting" (red) state, per the widget's own clock. Deliberately NOT
-    // derived from the record's "ts": adapters/claude/hook.sh's write_sid()
-    // unconditionally stamps ts = now on every write, including a
-    // subsequent idle Notification that re-affirms "waiting" without
-    // actually changing state -- so ts does not reliably mark
-    // entry-to-waiting (it would keep resetting the clock on every idle
-    // nudge and the session might never escalate). Cleared for any session
-    // that stops being "waiting" -- see PruneMissing below -- so a session
-    // that resolves and later waits again starts a fresh clock, not a
-    // resumed one.
+    // (host, sid) -> when the widget first saw this session urgent
+    // (SessionRecord.IsUrgent), by its own clock. Not the record's "ts": every
+    // write moves that, keep-alives included, so the session might never
+    // escalate. Cleared once the session is no longer urgent -- see
+    // PruneMissing below -- so the next wait starts a fresh clock.
     private readonly Dictionary<(string Host, string Sid), DateTimeOffset> _firstSeenRed = new();
 
     public LampEffectsResult Update(IReadOnlyList<SessionRecord> sessions, LampsSnapshot previous, LampsSnapshot current, DateTimeOffset now, BeaconConfig cfg)
@@ -114,7 +108,7 @@ public sealed class LampEffectsState
             DateTimeOffset? earliestWaiting = null;
             foreach (var rec in sessions)
             {
-                if (!string.Equals(rec.State, "waiting", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!rec.IsUrgent) continue;
                 var key = (rec.Host, rec.Sid);
                 waitingKeys.Add(key);
                 if (!_firstSeenRed.TryGetValue(key, out var firstSeen))

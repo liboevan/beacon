@@ -149,7 +149,7 @@ run_case "4. Stop with subagent alive -> stays working"
 send '{"hook_event_name":"UserPromptSubmit","session_id":"aaaa4444","cwd":"/tmp/proj4","agent_type":"nikita","prompt":"do work"}'
 send '{"hook_event_name":"SubagentStart","session_id":"aaaa4444","agent_id":"sub1"}'
 send '{"hook_event_name":"Stop","session_id":"aaaa4444","last_assistant_message":"main turn done"}'
-check "4. Stop with subagent alive -> stays working" aaaa4444 state=working reason=
+check "4. Stop with subagent alive -> stays working" aaaa4444 state=working reason=background
 
 # ============================================================================
 # 5. ...then SubagentStop draining to 0 -> bg_done, reason cleared
@@ -196,6 +196,112 @@ send '{"hook_event_name":"Stop","session_id":"aaaa9999","last_assistant_message"
 check "9a. Stop -> waiting/phase_done" aaaa9999 state=waiting reason=phase_done
 send '{"hook_event_name":"UserPromptSubmit","session_id":"aaaa9999","cwd":"/tmp/proj9","agent_type":"nikita","prompt":"second turn"}'
 check "9b. new turn_start clears reason" aaaa9999 state=working reason=
+
+# ============================================================================
+# 10. answering a permission prompt turns red back to green
+# ============================================================================
+run_case "10. permission lifts"
+P='"session_id":"bbbb1010","cwd":"/tmp/p"'
+send "{\"hook_event_name\":\"UserPromptSubmit\",$P,\"prompt\":\"x\",\"session_title\":\"my session\"}"
+check "10a. session_title becomes name" bbbb1010 name="my session"
+send "{\"hook_event_name\":\"PreToolUse\",$P,\"tool_name\":\"Read\",\"tool_use_id\":\"t0\",\"agent_id\":\"sub\"}"
+send "{\"hook_event_name\":\"PreToolUse\",$P,\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\"}"
+send "{\"hook_event_name\":\"Notification\",$P,\"notification_type\":\"permission_prompt\",\"message\":\"use Bash\"}"
+check "10b. blocked" bbbb1010 state=waiting reason=permission ask="use Bash"
+send "{\"hook_event_name\":\"PostToolUse\",$P,\"tool_name\":\"Read\",\"tool_use_id\":\"t0\",\"agent_id\":\"sub\"}"
+check "10c. another call finishing does not lift it" bbbb1010 state=waiting reason=permission
+send "{\"hook_event_name\":\"PreToolUse\",$P,\"tool_name\":\"Read\",\"tool_use_id\":\"t2\",\"agent_id\":\"sub\"}"
+check "10d. a subagent's new call does not lift it" bbbb1010 state=waiting reason=permission
+send "{\"hook_event_name\":\"PostToolUse\",$P,\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\"}"
+check "10e. the approved call finishing lifts it" bbbb1010 state=working reason= ask=
+send "{\"hook_event_name\":\"PreToolUse\",$P,\"tool_name\":\"Bash\",\"tool_use_id\":\"t3\"}"
+send "{\"hook_event_name\":\"Notification\",$P,\"notification_type\":\"permission_prompt\",\"message\":\"m\"}"
+send "{\"hook_event_name\":\"PreToolUse\",$P,\"tool_name\":\"Read\",\"tool_use_id\":\"t4\"}"
+check "10f. denied: the main agent's next call lifts it" bbbb1010 state=working reason=
+
+run_case "11. AskUserQuestion is a question until answered"
+P='"session_id":"bbbb1111","cwd":"/tmp/p"'
+send "{\"hook_event_name\":\"UserPromptSubmit\",$P,\"prompt\":\"x\"}"
+send "{\"hook_event_name\":\"PreToolUse\",$P,\"tool_name\":\"AskUserQuestion\",\"tool_use_id\":\"q1\",\"tool_input\":{\"questions\":[{\"question\":\"A or B?\"}]}}"
+check "11a. question" bbbb1111 state=waiting reason=question ask="A or B?"
+send "{\"hook_event_name\":\"Notification\",$P,\"notification_type\":\"permission_prompt\",\"message\":\"m\"}"
+check "11b. its own notification keeps the text" bbbb1111 reason=question ask="A or B?"
+send "{\"hook_event_name\":\"PostToolUse\",$P,\"tool_name\":\"AskUserQuestion\",\"tool_use_id\":\"q1\"}"
+check "11c. answered" bbbb1111 state=working reason=
+
+run_case "12. a SubagentStop with no start decides nothing"
+P='"session_id":"bbbb1212","cwd":"/tmp/p"'
+send "{\"hook_event_name\":\"UserPromptSubmit\",$P,\"prompt\":\"x\"}"
+send "{\"hook_event_name\":\"Stop\",$P,\"last_assistant_message\":\"hi\",\"background_tasks\":[]}"
+send "{\"hook_event_name\":\"SubagentStop\",$P,\"agent_id\":\"ghost\",\"agent_type\":\"\"}"
+check "12. stays red" bbbb1212 state=waiting reason=phase_done
+
+run_case "13. closing marks and background tasks"
+stop() { send "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"$1\",\"prompt\":\"x\"}"; send "{\"hook_event_name\":\"Stop\",\"session_id\":\"$1\",\"last_assistant_message\":\"$2\",\"background_tasks\":[$3]}"; }
+SH='{"id":"b1","type":"shell","status":"running"}'
+stop c1 '## x\n⚖️ Needs your decision\n- say **go**' "$SH"
+check "13a. decision outranks background work" c1 state=waiting reason=decision ask="say go"
+stop c2 'x\n⏳ ela pending · the build · 5m' ''
+check "13b. pending" c2 state=working reason=pending ask="the build"
+stop c3 'x\n— ela out 🦀' ''
+check "13c. out" c3 state=idle reason=out
+send '{"hook_event_name":"Notification","session_id":"c3","notification_type":"idle_prompt"}'
+check "13d. idle nudge does not reopen it" c3 state=idle reason=out
+stop c4 'plain' "$SH"
+check "13e. background shell" c4 state=working reason=background
+stop c5 'plain' '{"id":"a1","type":"subagent","status":"running"}'
+send '{"hook_event_name":"SubagentStop","session_id":"c5","agent_id":"a1","background_tasks":[{"id":"a1","type":"subagent","status":"running"}]}'
+check "13f. last background agent done, start never seen" c5 state=bg_done
+
+run_case "14. logs and garbage collection"
+check_absent "14a. no payload log by default" "$SANDBOX_TMPDIR/claude-beacon/debug.log"
+H="$(hostname)"
+echo "{\"sid\":\"dead\",\"state\":\"working\",\"host\":\"$H\",\"pid\":4194999,\"pid_start\":\"1\"}" >"$(sid_file dead)"
+echo "{\"sid\":\"far\",\"state\":\"working\",\"host\":\"other\",\"pid\":4194999}" >"$(sid_file far)"
+S1="$(cut -d')' -f2- /proc/$$/stat | awk '{print $20}')"
+echo "{\"sid\":\"live\",\"state\":\"waiting\",\"host\":\"$H\",\"pid\":$$,\"pid_start\":\"$S1\"}" >"$(sid_file live)"
+touch -d '2 days ago' "$(sid_file dead)" "$(sid_file far)" "$(sid_file live)"
+rm -f "$SANDBOX_TMPDIR/claude-beacon/gc.stamp"
+SERVED="$("$PY_BIN" -c "import sys,json;sys.path.insert(0,'$REPO_ROOT/serve');sys.dont_write_bytecode=True;import beacon_serve as b;print(sorted((r['sid'],r.get('alive')) for r in b.load_sessions('$SANDBOX_SESSIONS_DIR') if r['sid'] in('dead','far','live')))")"
+[ "$SERVED" = "[('far', None), ('live', True)]" ] && pass_case "14b. serve drops dead, marks alive" || fail_case "14b. serve" "$SERVED"
+send '{"hook_event_name":"UserPromptSubmit","session_id":"c9","prompt":"x"}'
+check_absent "14c. dead record collected" "$(sid_file dead)"
+check_present "14d. other host's record kept" "$(sid_file far)"
+check_present "14e. live record kept" "$(sid_file live)"
+
+run_case "15. an idle nudge in a turn that never got its Stop (interrupted)"
+send '{"hook_event_name":"UserPromptSubmit","session_id":"c6","prompt":"x"}'
+send '{"hook_event_name":"SubagentStart","session_id":"c6","agent_id":"a1"}'
+send '{"hook_event_name":"Notification","session_id":"c6","notification_type":"idle_prompt","message":"m"}'
+check "15a. finished, not a permission request" c6 state=waiting reason=phase_done ask=
+send '{"hook_event_name":"UserPromptSubmit","session_id":"c6","prompt":"y"}'
+check "15b. the next prompt resumes it" c6 state=working reason=
+
+run_case "16. a payload larger than one environment variable may be (128 KB)"
+P='"session_id":"c7","cwd":"/tmp/p"'
+BIG="$(printf 'x%.0s' {1..300000})"
+send "{\"hook_event_name\":\"UserPromptSubmit\",$P,\"prompt\":\"$BIG\"}"
+check "16a. huge prompt" c7 state=working
+send "{\"hook_event_name\":\"PreToolUse\",$P,\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\"}"
+send "{\"hook_event_name\":\"Notification\",$P,\"notification_type\":\"permission_prompt\",\"message\":\"m\"}"
+send "{\"hook_event_name\":\"PostToolUse\",$P,\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\",\"tool_response\":\"$BIG\"}"
+check "16b. huge tool output still lifts the prompt" c7 state=working reason=
+send "{\"hook_event_name\":\"Stop\",$P,\"last_assistant_message\":\"$BIG\\n— ela out 🦀\"}"
+check "16c. huge reply, mark still read" c7 state=idle reason=out
+
+run_case "17. names and injected prompts"
+send '{"hook_event_name":"UserPromptSubmit","session_id":"c8","prompt":"real task"}'
+send '{"hook_event_name":"UserPromptSubmit","session_id":"c8","prompt":"<agent-message from=\"a1\">x</agent-message>"}'
+check "17a. an agent's message is not the task" c8 task="real task"
+REG="$SANDBOX_TMPDIR/cfg"; mkdir -p "$REG/sessions"
+served_name() { CLAUDE_CONFIG_DIR="$REG" "$PY_BIN" -c "import sys;sys.path.insert(0,'$REPO_ROOT/serve');sys.dont_write_bytecode=True;import beacon_serve as b;print(b.current_name({'sid':'live','source':'claude','host':'$H','pid':$$}))"; }
+name_is() { local got; got="$(served_name)"; [ "$got" = "$2" ] && pass_case "$1" || fail_case "$1" "got '$got'"; }
+echo '{"sessionId":"live","name":"renamed","nameSource":"user"}' >"$REG/sessions/$$.json"
+name_is "17b. serve shows a /rename at once" renamed
+echo '{"sessionId":"live","name":"tmp-1f","nameSource":"derived"}' >"$REG/sessions/$$.json"
+name_is "17c. a placeholder name is not used" ""
+echo '{"sessionId":"other","name":"x","nameSource":"user"}' >"$REG/sessions/$$.json"
+name_is "17d. another session's name is not used" ""
 
 # ============================================================================
 # summary

@@ -20,16 +20,14 @@ Beacon 的构建过程**不会**自动运行任何安装脚本,也**不会**触�
 
 | 拓扑 | Claude Code 运行在 | Hook 脚本 | 绑定位置 | 状态写入位置 |
 |----------|---------------------|-------------|----------|-------------------|
-| **WSL** | WSL(Linux) | `adapters/claude/hook.sh`(bash) | WSL 的 `~/.claude/settings.json` | `/mnt/c/Users/<user>/.beacon/sessions/` |
+| **WSL** | WSL(Linux) | `adapters/claude/hook.sh`(bash) | WSL 的 `~/.claude/settings.json` | WSL 内的 `~/.beacon/sessions/`;设 `BEACON_TRANSPORT=windows-mount` 时为 `/mnt/c/Users/<user>/.beacon/sessions/` |
 | **原生 Windows** | 直接在 Windows 上,不经过 WSL | `adapters/claude/hook.ps1`(PowerShell) | Windows 自己的 `%USERPROFILE%\.claude\settings.json` | 本机的 `%USERPROFILE%\.beacon\sessions\` |
 
-两种 hook 变体共享完全相同的每会话 JSON 契约、相同的 8 事件状态机
-(`UserPromptSubmit` / `Notification` / `Stop` / `SubagentStart` /
-`SubagentStop` / `PreToolUse` / `PostToolUse` / `SessionEnd`——中间两个是
-v2 收尾 Pass B 新增的保活 keep-alive 事件,`SessionEnd` 是已关闭会话的
-僵尸问题修复)、相同的 `who`/`task` 判定逻辑和 toast 触发条件(见
-[`event-schema.md`](event-schema.md))——它们是同一套行为的两种实现,而
-不是两个不同的功能。挂件(`windows/beacon-widget/`)并不关心、也不需要知道
+两种 hook 变体写同样格式的每会话 JSON,处理同样的 8 个事件(`UserPromptSubmit` /
+`Notification` / `Stop` / `SubagentStart` / `SubagentStop` / `PreToolUse` /
+`PostToolUse` / `SessionEnd`),但 `hook.ps1` 用的是较早的规则:没有 `idle` 状态、
+不支持跳转、`reason` 取值较少。见 [`event-schema.md`](event-schema.md)"两个 hook 变体的
+对等关系"。挂件(`windows/beacon-widget/`)并不关心、也不需要知道
 是哪种拓扑写入了某个会话文件;它只是轮询会话目录,这也是两种变体最终都
 收敛到同一种目录结构的原因。
 
@@ -125,7 +123,7 @@ v2 收尾 Pass B 新增的保活 keep-alive 事件,`SessionEnd` 是已关闭会�
 ```
 
 `PreToolUse`/`PostToolUse` 是 v2 收尾 Pass B 新增的保活(keep-alive)绑定——
-只重新盖 `ts` 戳,不产生任何 toast,见 [`event-schema.md`](event-schema.md)
+刷新 `ts`,并识别提问和已得到回应的提示,不产生任何 toast,见 [`event-schema.md`](event-schema.md)
 "hook 消费的事件"。`SessionEnd` 是已关闭会话的僵尸问题修复——会删除该
 会话的 sid 文件,让一个已关闭的会话不再继续亮灯;同样从不产生 toast。
 (把路径换成你克隆本仓库后 `adapters/claude/hook.sh` 的绝对路径。)重启/重新
@@ -650,6 +648,24 @@ source 即便"失败"也永远不算宕机;以及 `border_health_enabled: false`
 外加一个整体 `pass`。验证的是
 [`lamp-semantics.md`](lamp-semantics.md)"状态感知的过期"一节。
 
+**挂件,无头模式,注意力队列自测:**
+
+```powershell
+& ".\windows\beacon-widget\publish\beacon-widget.exe" --selftest-queue
+```
+
+验证队列的分组、排序、跳转条件,以及 `alive` 对过期的影响。另有四个
+检查用的命令:
+
+| 命令 | 作用 |
+|---|---|
+| `--render-queue <sessions-dir> <out.png>` | 把一个 sessions 目录的队列画成 PNG |
+| `--render-menu <out.png>` | 把设置菜单画成 PNG |
+| `--render-tip <sessions-dir> <out.png>` | 把悬停提示画成 PNG |
+| `--focus-pane <distro> <session> <pane>` | 切到一个 zellij pane,不提窗口 |
+
+`--render-*` 末尾加 `zh` 用中文,`--render-queue` 加 `guide` 展开灯语说明。
+
 **挂件,无头模式,挂件尺寸(`scale`)自测:**
 
 ```powershell
@@ -704,18 +720,16 @@ echo '{"hook_event_name":"UserPromptSubmit","session_id":"abc123def456","cwd":"/
 `working`),并且不会触发任何 toast(`BEACON_TOAST=off` 会覆盖配置里的
 设置,仅对这一次测试运行生效)。可以接着尝试:
 
-- 一个 `Notification` 载荷(如果该会话的 `main_turn` 仍是 `working`——
-  也就是一次真正的回合中输入/权限请求——`state` 会变为 `waiting`,无论
-  子任务是否活跃都始终显示红灯;否则,一旦 `main_turn` 已经 `ended`,
-  `state` 会变为 `waiting`,除非子任务仍在活跃,此时 `state` 会保持
-  `working`——或者,如果该会话已经是 `bg_done`,`state` 会完全保持不变,
-  这样一个后台完成信号就能扛过一次空闲通知)。
-- 一个带有 `"last_assistant_message"` 字段的 `Stop` 载荷(如果没有子任务
-  活跃,`state` 会变为 `waiting`,否则保持 `working`;`msg` 会被填入)。
-- 一个带有 `"agent_id"` 字段的 `SubagentStart` 载荷(`state` 会变为
-  `working`),接着一个带相同 `agent_id` 的 `SubagentStop` 载荷(如果主
-  回合已经结束、且这是最后一个活跃子任务,`state` 会变为 `bg_done`,否则
-  保持 `working`)。
+- 一个带 `"notification_type":"permission_prompt"` 的 `Notification` 载荷(`state` →
+  `waiting`,`reason` → `permission`)。`idle_prompt` 不会改动已有 `reason` 的
+  `waiting`、`bg_done` 或 `idle`。
+- 一个带 `"last_assistant_message"` 的 `Stop` 载荷(`state` → `waiting` /
+  `phase_done`,`msg` 会被填入)。最后一行写成 `⏳ …` 得到 `working` / `pending`,以
+  `🦀` 结尾得到 `idle`;载荷里带 `"background_tasks"` 且有 `running` 项则为
+  `working` / `background`。
+- 在主回合进行中发一个带 `"agent_id"` 的 `SubagentStart`,再发 `Stop`,最后发同一
+  `agent_id` 的 `SubagentStop`(`state` 依次为 `working`、`working`、`bg_done`)。没有
+  先发 `SubagentStart` 的 `SubagentStop` 不改变任何东西。
 - 一个 `PreToolUse`(或 `PostToolUse`)载荷——保活 keep-alive(v2 收尾
   Pass B),例如:
   ```bash
@@ -736,8 +750,8 @@ echo '{"hook_event_name":"UserPromptSubmit","session_id":"abc123def456","cwd":"/
 
 ……借此观察读-合并-写流程如何在所有事件之间保留 `task`,以及
 [`lamp-semantics.md`](lamp-semantics.md)中的完整转换表如何逐步演出。可以
-查看 `${TMPDIR:-/tmp}/claude-beacon/debug.log` 获取 hook 收到的每个原始
-载荷的日志,以及在真正触发 toast 时查看
+设置 `BEACON_DEBUG=1` 后查看 `${TMPDIR:-/tmp}/claude-beacon/debug.log`,获取 hook 收到的
+每个原始载荷(默认关闭),以及在真正触发 toast 时查看
 `${TMPDIR:-/tmp}/claude-beacon/ps.log` 获取 toast 子进程的输出。
 
 **原生 Windows hook,干跑测试**(思路相同,不涉及 WSL):
@@ -750,7 +764,8 @@ echo '{"hook_event_name":"UserPromptSubmit","session_id":"abc123def456","cwd":"/
 (先设置 `$env:BEACON_TOAST = "off"` 以抑制这次测试运行的 toast。)会写入/
 更新 `%USERPROFILE%\.beacon\sessions\abc123def456.json`。接着可以尝试
 `Notification`/`Stop`/`SubagentStart`/`SubagentStop` 载荷(与上面 bash 示例
-相同的形状),观察完全相同的 `working`/`waiting`/`bg_done` 转换表演出。
+相同的形状)。`hook.ps1` 用的是较早的规则,结果会不同,见
+[`event-schema.md`](event-schema.md)"两个 hook 变体的对等关系"。
 可以查看 `%TEMP%\claude-beacon\debug.log` 获取原始的每载荷日志。
 
 **安装脚本干跑测试(不触碰你真实的 settings.json):**
@@ -770,6 +785,7 @@ beacon/
 ├── build-widget.sh              一键式 Docker 构建 -> windows/beacon-widget/publish/beacon-widget.exe
 ├── docs/
 │   ├── lamp-semantics.md / .en.md   权威规范:三盏灯、每会话状态机、挂件渲染/效果、完整示例
+│   ├── attention-queue.md / .en.md  注意力队列与跳转:分组、支持范围、排查
 │   ├── config.md / .en.md           配置项参考(含 v2 Phase 1 的 sources 键)
 │   ├── install.md / .en.md          本文档:两种拓扑、前置条件、安装/卸载、挂件构建、手动测试、仓库目录结构
 │   ├── event-schema.md / .en.md     权威的每会话 JSON 契约 + 填充它的 hook 事件(含 v2 Phase 1 的 source/host 字段)
@@ -780,10 +796,11 @@ beacon/
 │   ├── _lib/                     共享的、对工具无感知的核心
 │   │   ├── beacon-adapter.sh    bash 版共享库(win-profile 解析、sessions_dir/config_path 解析、调用共享引擎、发 toast)
 │   │   ├── beacon-adapter.ps1   PowerShell 版共享库(函数 Invoke-BeaconAdapterEvent)
-│   │   └── beacon_adapter_engine.py   状态机引擎——sid 文件原子读-合并-写、working/waiting/bg_done 状态机;只认归一化 envelope,不认识任何具体工具
+│   │   ├── beacon_adapter_engine.py   状态机引擎——sid 文件原子读-合并-写、working/waiting/bg_done/idle 状态机;只认归一化 envelope,不认识任何具体工具
+│   │   └── focus-pane.sh           在 zellij 里切到指定 pane,供挂件跳转调用
 │   ├── claude/                   Claude Code 的 adapter
 │   │   ├── hook.sh              WSL 端——把 Claude Code 的 8 个事件翻译成 envelope,唯一存放 Claude quirks(`<task-notification>` 忽略规则等)的地方
-│   │   ├── hook.ps1             原生 Windows 端——与 hook.sh 完全对等
+│   │   ├── hook.ps1             原生 Windows 端——同样的 8 个事件,规则停留在较早版本(见 docs/event-schema.md)
 │   │   ├── install.sh           WSL 端 settings.json 绑定(生产模式由 install-adapter.sh 驱动;--dev 直接绑定仓库路径,不会自动运行)
 │   │   ├── uninstall.sh         反向操作
 │   │   └── README.md            Claude 的事件->op 映射 + quirks
@@ -816,6 +833,13 @@ beacon/
     │   ├── BorderHealthState.cs   v2 收尾 Pass C(已实现):外壳边框的聚合可达性通道,与三盏灯正交——按 source(本地目录模式下则是那个隐式的单一本地 source)去抖动追踪健康度,归纳成 Healthy/Degraded/Blackout;同时驱动 MainWindow.ApplyBorderHealth(边框脉动)和空闲心跳的门控信号;可脱离窗口/Dispatcher 单测(见 --selftest-border-health)
     │   ├── SessionStore.cs        读取/解析会话文件,执行 drop_minutes 清理(v2 收尾 Pass B 起改为状态感知,working 会话改用 working_max_minutes,见 Staleness.cs);v2 Phase 1 新增 FilterFresh()(同样的新鲜度过滤,但不删除文件,供 HTTP sources 路径复用);v2 收尾 Pass C 给 Load() 新增一个带 `out bool ok` 的重载(本地目录模式的边框健康度信号)
     │   ├── Staleness.cs           v2 收尾 Pass B 新增:working 会话专属的过期/删除 cutoff(working_max_minutes,而非 stale_minutes/drop_minutes)的唯一判断逻辑,供 SessionStore.Load/FilterFresh 和 LampReducer.Reduce 三处共用,不会出现不一致(见 docs/lamp-semantics.md"状态感知的过期")
+    │   ├── AttentionQueue.cs      会话列表 -> 队列行(分组、排序、文字;纯函数,见 --selftest-queue)
+    │   ├── QueueWindow.cs         队列窗口(见 docs/attention-queue.md)
+    │   ├── PaneJumper.cs          点击队列行后提窗口、切 zellij pane
+    │   ├── MenuTheme.cs           右键菜单的深色圆角样式
+    │   ├── StripTip.cs            灯条的悬停提示
+    │   ├── LampGuide.cs           队列窗口底部的灯语说明
+    │   ├── Loc.cs                 界面文字的中文翻译与语言选择
     │   ├── HttpSourcePoller.cs    v2 Phase 1(已实现):轮询 config 里的 sources 列表(GET {url}/sessions,bearer token),按 host+sid 合并;per-source degrade -- 见 docs/architecture-v2.md
     │   ├── BeaconConfig.cs        config.json 加载器(容忍注释/尾随逗号),含默认值 + mode/working_effect/background_opacity/border/off_style/窗口位置/sources(v2 Phase 1)/绿灯确认脉冲/入场脉冲/红灯升级分钟数/空闲心跳(v2 polish) + ConfigTemplateJson(带注释模板的唯一权威副本,也以 beacon.config.example.json 的形式提供)+ EnsureConfigFileExists()(首次运行模板写入)+ SaveMode()/SaveWindowPosition() 写入器 + Darken()(off_style="tinted" 的颜色计算)+ Brighten()(red_escalate_minutes 的颜色计算,v2 polish)
     │   ├── SessionRecord.cs       每会话 JSON 的形状(见 docs/event-schema.md"契约";v2 Phase 1 新增 source/host 字段 + ApplyDefaults() 回填)
@@ -865,4 +889,3 @@ beacon/
   非 100% 缩放比例下可能出现错位的原因。`app.manifest` 显式声明了
   `PerMonitorV2`(通过 csproj 里的 `ApplicationManifest` 接入),因此挂件
   无论在哪种显示缩放比例下都能保持清晰渲染和正确布局。
-</content>

@@ -8,7 +8,7 @@
 `adapters/_lib/beacon_adapter_engine.py`(状态机实际落地的地方)、
 `windows/beacon-widget/LampReducer.cs`、`windows/beacon-widget/MainWindow.cs`、
 `windows/beacon-widget/TrayIcon.cs`、`windows/beacon-widget/LampEffectsState.cs`、
-`windows/beacon-widget/BorderHealthState.cs`)
+`windows/beacon-widget/BorderHealthState.cs`、`windows/beacon-widget/Staleness.cs`)
 有分歧,说明其中一个错了——两边都要修。
 另见 [`event-schema.md`](event-schema.md)了解这些状态被写入的每会话 JSON
 契约的确切格式,[`config.md`](config.md)了解每一个挂件/hook 配置项,以及仓库
@@ -22,120 +22,117 @@
 
 | 灯 | 会话状态 | 含义 |
 |------|---------------|---------|
-| 🔴 红 | `waiting` | 需要你——回合已结束且没有任何任务在跑,或触发了权限/输入提示 |
+| 🔴 红 | `waiting` | 需要你——在等一个具体答复(权限、提问、决策,闪烁),或回合刚结束、什么都没在跑(常亮) |
 | 🟡 黄 | `bg_done` | 后台完成——在你已经不再盯着这个回合之后,最后一个子任务刚刚完成 |
-| 🟢 绿 | `working` | 忙碌中——主回合正在进行,或仍有子任务在跑 |
+| 🟢 绿 | `working` | 忙碌中——主回合正在进行,或仍有后台任务在跑,或回复声明还在等别的东西 |
+| (不亮) | `idle` | 回复声明已全部完成,可以关闭。只出现在队列里 |
 
-`waiting` → 红,`bg_done` → 黄,`working` → 绿。这三个字符串就是 hook 写入
-的确切 `state` 取值,也是挂件的 `LampReducer` 唯一能识别的值——**hook 和
-挂件必须在这几个字面字符串上保持一致**,这份一致性正是两个部件之间的全部
-契约。状态名本身与灯的颜色是独立的两件事——`BeaconConfig` 的 `colors.*`
+`waiting` → 红,`bg_done` → 黄,`working` → 绿,`idle` 不点亮任何灯。这几个
+字符串就是 hook 写入的确切 `state` 取值——**hook 和挂件必须在字面上保持
+一致**。`reason` 字段进一步限定状态(见下文),红灯闪还是常亮由它决定。每个会话
+各自的状态在[注意力队列](attention-queue.md)里逐行列出。状态名本身与灯的颜色是独立的两件事——`BeaconConfig` 的 `colors.*`
 配置项是按它所绘制的那盏灯命名的(`red`/`amber`/`green`/`off`),而不是按点亮它
 的状态命名,详见下文"挂件渲染"一节以及 [`config.md`](config.md)中的配置项
 参考。
 
 ## 每会话状态机(hook 端)
 
-hook(`adapters/claude/hook.sh` 以及行为完全一致的 `adapters/claude/hook.ps1`)会
-按主会话(以 `session_id` 为键)维护两项内部记录——从不直接暴露给挂件,仅
-用于决定该写入什么样的 `state`:
+本节描述 `adapters/claude/hook.sh`(WSL/Linux)。原生 Windows 的 `hook.ps1`
+实现的是较早的规则,差异见 [`event-schema.md`](event-schema.md)"两个 hook
+变体的对等关系"。
+
+hook 按主会话(以 `session_id` 为键)维护几项内部记录,只用于决定写入什么:
 
 - **`main_turn`**:`UserPromptSubmit` 之后为 `"working"`,`Stop` 之后为
   `"ended"`。
-- **活跃子任务计数**:`SubagentStart` 会新增一条记录(以 `agent_id` 为键),
-  `SubagentStop` 会移除对应记录。计数即该集合的大小。
+- **活跃子任务集合**:`SubagentStart` 加入 `agent_id`,`SubagentStop` 移除。
+  每次 `Stop` 用载荷里的 `background_tasks` 校准一次,漏掉的事件不会让计数
+  一直偏下去。
+- **未完成的工具调用**:用来判断一次权限提示或提问是否已经得到回应。
 
-sid 文件的 `state` 字段永远精确地是 `working` / `waiting` / `bg_done` 三者
-之一,由下表决定:
+| 事件 | 新 `state` / `reason` |
+|-------|-------------|
+| `UserPromptSubmit` | `working`,清空 `reason`。 |
+| `Stop` | 见下面"回合结束时的判断"。 |
+| `Notification`,类型 `permission_prompt` | `waiting` / `permission`,不论主回合或后台子任务处于什么状态。若已是 `question` 则保持不变,保留问题原文。 |
+| `Notification`,类型 `idle_prompt` | 只是提醒,不推翻已有结论:`idle`、`bg_done`、带 `reason` 的 `waiting`,以及 `working` / `pending`、`working` / `background` 都保持不变。若该回合没有收到过 `Stop`(被中断),则写 `waiting` / `phase_done`。 |
+| `PreToolUse`,工具是 `AskUserQuestion` 或 `ExitPlanMode` | `waiting` / `question`。 |
+| 其他 `PreToolUse` / `PostToolUse` | 只刷新 `ts`;若权限或提问刚得到回应则恢复 `working`,见下。 |
+| `SubagentStart` | `working`;会话正在等你(`waiting`)时不变。 |
+| `SubagentStop` | 该子任务的开始事件没见过:什么都不改。会话是 `waiting` 或 `idle`:不变。否则,主回合已结束且没有其他后台任务则为 `bg_done`,还有则为 `working`。 |
+| `SessionEnd` | 删除记录。 |
 
-| 事件 | 新 `state` | 说明 |
-|-------|-------------|-------|
-| `UserPromptSubmit` | `working` | 始终如此——清除任何之前的 `waiting`/`bg_done`。同时把 `main_turn` 设为 `working`。 |
-| `Stop` | 若活跃子任务计数 > 0 则为 `working`,否则为 `waiting` | 先把 `main_turn` 设为 `ended`,再根据(此刻最新的)计数做判断。 |
-| `Notification` | 若 sid 文件当前 `state` 已是 `bg_done`,则保持不变;否则若 `main_turn == working` 则为 `waiting`(**无论**活跃子任务计数是多少);否则(`main_turn == ended`)若活跃子任务计数 > 0 则为 `working`,否则为 `waiting` | `bg_done` 这道防线排在最前:一次空闲的"等待输入"通知绝不能把一个后台完成信号打回红灯(详见下文"`bg_done` 在空闲通知面前保持不变")。其次是 `main_turn == working` 判断:真正的回合中输入/权限请求永远显示红灯,哪怕此时恰好有个后台子任务在跑——用户需要关注的不是那个子任务。只有当 `main_turn == ended`(回合已经结束之后才触发的空闲"等待输入"提醒,不是真正的回合中请求)时,计数才起作用,这与 `Stop` 自身的判断逻辑一致——此时若还有子任务在跑,说明工作仍在进行(绿灯),而不是假的"需要你"(红灯)。该事件**不会**修改 `main_turn`/计数,只是读取它们。 |
-| `SubagentStart` | `working` | 计数加一;无论 `main_turn` 是什么,状态都是 `working`。 |
-| `SubagentStop` | 若计数归零**且** `main_turn == ended` 则为 `bg_done`,否则为 `working` | 先把计数减一,再做判断。目前 `exit_reason == "error"` 与正常完成一视同仁(同样写 `bg_done`)——详见下文"未来可能的增强"。 |
+### 回合结束时的判断
 
-除 `Notification` 之外,以上规则仍可归纳为同一条基于"或"的稳态规则:
+`Stop` 按顺序取第一条成立的规则。前两条和第四条看回复里的**收尾标记**:
 
-- **`working`**(绿)——当 `main_turn == working` 或活跃计数 > 0。
-- **`waiting`**(红)——当 `main_turn == ended` 且计数为 0——轮到你回应了。
-- **`bg_done`**(黄)——恰好在*最后一个*子任务完成(`SubagentStop` 把计数
-  归零)且此时 `main_turn == ended` 的那一刻——即一次后台完成。会一直保持
-  这个状态,直到下一次 `UserPromptSubmit`(→ `working`)或该会话过期(挂件
-  侧的截止判断,见下文)——期间触发的空闲 `Notification` **不会**清除它
-  (详见下文"黄灯在新提示词出现或过期之前一直保持")。
+| 顺序 | 条件 | `state` / `reason` |
+|---|---|---|
+| 1 | 最后一行不是第 2、4 条的标记,且回复里有以 `⚖️` 开头的行(决策段) | `waiting` / `decision` |
+| 2 | 最后一行以 `⏳` 开头 | `working` / `pending` |
+| 3 | 仍有后台任务在跑(子任务、shell、monitor) | `working` / `background` |
+| 4 | 最后一行以 `🦀` 结尾 | `idle` / `out` |
+| 5 | 以上都不是 | `waiting` / `phase_done` |
 
-**`Notification` 是这条"或"规则唯一的刻意例外**——它并不是简单地从上面的
-稳态规则重新推导出 `working`/`waiting`,而是套用自己的优先级顺序:
+不使用标记的会话只会落到第 3 或第 5 条。
 
-1. 若该会话已经是 `bg_done`,保持不变(详见下文"`bg_done` 在空闲通知面前
-   保持不变")——绝不会落入下面任一分支。
-2. 否则若 `main_turn == working`,写入 `waiting`——**即便**按上面的稳态
-   规则本应得到 `working`(此时活跃计数完全可能 > 0)。这是刻意的覆盖:一次
-   真正的回合中输入/权限请求永远显示红灯,因为此刻主回合本身正卡在等用户
-   响应,无论后台子任务当下在做什么都不影响这一点。
-3. 否则(`main_turn == ended`)回退到稳态规则本身的计数判断:若活跃计数 > 0
-   则为 `working`(还有子任务在跑,说明这只是一次空闲提醒而非真正的请求,
-   工作也还没完成),否则为 `waiting`(确实空闲、什么都没在跑、轮到你了)。
+常驻的后台 shell(例如 dev server)会让没有标记的会话一直停在第 3 条,
+显示绿灯。
 
-**优先级说明**:"后台完成之后 `bg_done` 会盖过 `waiting`"并不是一条需要
-单独实现的规则——它是事件顺序自然产生的结果。一次计数已经为 0 的 `Stop`
-会写入 `waiting`;如果这时一个仍在收尾的子任务随后完成、耗尽了最后一个活跃
-名额,那次 `SubagentStop` 会写入 `bg_done`,覆盖掉片刻之前写下的 `waiting`。
+### 权限或提问何时算已回应
 
-## `reason`:限定一个会话*为什么*是 `waiting`
+Claude Code 没有"用户已批准"的事件,只能从工具调用推断。满足任一条就恢复
+`working`:
 
-`waiting`(红灯)其实可能代表两种截然不同的情况——一个用户此刻必须回应的
-回合中途权限/输入请求,或者只是一次"回合刚刚结束,轮到你了"的例行提醒——
-sid 文件的 `reason` 字段(见 [`event-schema.md`](event-schema.md)"reason")
-把它们区分开来,这纯粹是 adapter 侧的逻辑,只取决于*是哪个事件写下了这次
-`waiting`*:
+- 提示出现时尚未完成的工具调用**全部**结束。并行调用里先完成一个不算,那一个
+  可能不是在等批准的那个。
+- 主 agent 发起了新的工具调用(例如拒绝之后继续)。子任务的新调用不算。
 
-| 写下 `waiting` 的事件 | `reason` |
-|------------------------------|----------|
-| `Notification` 且 `main_turn == working`(一次真正的回合中途请求) | `"permission"` |
-| `Stop` 且活跃计数为 0(回合刚结束,什么都没在跑) | `"phase_done"` |
-| `Notification` 且 `main_turn == ended` 且计数为 0(回合已结束之后的一次空闲提醒) | `"phase_done"` |
+所以批准一条耗时的命令后,红灯会亮到这条命令跑完。
 
-任何决定非 `waiting` 状态(`working` 或 `bg_done`——`turn_start`、
-`subagent_start`、`subagent_stop`,以及 `notify`/`turn_end` 里判定为
-`working` 的分支)的写入都会把 `reason` 清空为 `""`——一旦会话离开
-`waiting`,它就绝不会从上一条 `waiting` 记录里延续下来。`touch`
-(`PreToolUse`/`PostToolUse` 保活)完全不碰 `reason`,和它不拥有的其他
-字段一样,因为它本来就不改变 `state`。两个 hook 变体(`hook.sh`/
-`hook.ps1`)对这个字段的计算和写入完全一致。
+### 为什么忽略没见过开始的 `SubagentStop`
 
-**截至这次改动,这仍然只是 adapter 侧的事情。** 三盏灯的模型本身没有变——
-`reason` 只是限定一个 `waiting` 会话*属于哪一种*红灯,并不会新增第 4 盏灯,
-也不会改变哪盏灯被点亮。挂件自己的 `LampReducer` 目前还不读取这个字段
-(给"permission"和"phase_done"两种红灯做出不同的悬停标签或视觉效果是一个
-已记录、可行的后续方向——见下文"未来可能的增强"——这里没有实现)。
+Claude Code 内部的辅助 agent 只发 `SubagentStop`,不发 `SubagentStart`,多数
+没有 `agent_type`。把它们当成后台任务完成,会把刚亮起的红灯改成黄灯。
+
+## `reason`:限定状态的原因
+
+| `state` | `reason` | 含义 |
+|---|---|---|
+| `waiting` | `permission` | 等你批准一次工具调用 |
+| `waiting` | `question` | 等你回答问题或批准计划 |
+| `waiting` | `decision` | 回复以 `⚖️` 决策段收尾 |
+| `waiting` | `phase_done` | 回合结束,没有任何声明 |
+| `working` | `pending` | 回复声明在等别的东西(`⏳`) |
+| `working` | `background` | 回合结束,后台任务仍在跑 |
+| `idle` | `out` | 回复声明全部完成(`🦀`) |
+| `working`、`bg_done` | `""` | 无需限定 |
+
+`permission`、`question`、`decision` 合称**紧急**(`SessionRecord.IsUrgent`):
+它们在等一个具体答复。没有 `reason` 的 `waiting`(旧版生产者)也按紧急处理。
 
 ## 效果呈现(挂件端)
 
 `windows/beacon-widget/LampReducer.cs` 会把每个会话文件的 `state`(加上配置)
 归纳成每盏灯一个 `LampEffect`(`Off` / `Solid` / `Blink`)。三盏灯**始终同时
-存在**——没有按会话列出的行,也没有计数——每盏灯只回答"当前是否有 ≥1 个
+存在**——每盏灯只回答"当前是否有 ≥1 个
 会话处于这个状态",在每次轮询时对 sessions 目录下的每个 `*.json` 文件做一次
 归纳。多个会话/多种状态可以自然共存。
 
 | 灯 | 灭 | 常亮 | 闪烁 |
 |------|-----|-------|-------|
-| 红 | 没有会话处于 `waiting` | — | ≥1 个会话处于 `waiting`(这就是召唤信号) |
+| 红 | 没有会话处于 `waiting` | 只有 `reason: "phase_done"` 的 `waiting` 会话 | ≥1 个会话在等一个具体答复(权限、提问、决策) |
 | 黄 | 没有会话处于 `bg_done`(或唯一处于 `bg_done` 的会话已经过期) | ≥1 个 `bg_done` 会话已经过了短暂的闪烁窗口,从此之后一直保持常亮 | 某个 `bg_done` 会话进入该状态的时间在 `done_blink_seconds` 之内 |
 | 绿 | 没有会话处于 `working` | ≥1 个会话处于 `working`——纯色显示(`working_effect: "solid"`,默认)或呼吸式渐隐渐显(`working_effect: "pulse"`) | — |
 
-**注意**:`working` 会话的"灭"/"过期"判定用的是 `working_max_minutes`,
-*不是* `stale_minutes`——见下面"状态感知的过期"一节。红/黄两灯(`waiting`/
-`bg_done`)不受影响,仍然用 `stale_minutes`/`drop_minutes`。
+**注意**:各状态多久后熄灭不一样,见下面"状态感知的过期"一节。
 
 `working_effect: "pulse"` 只是浮窗挂件自身的渲染选项(上表中灯的 灭/常亮
 *状态*本身不受影响)。托盘图标里的迷你灯无论 `working_effect` 是什么,绿灯
 永远以纯色 常亮/灭 呈现——在那么小的托盘图标尺寸上做动画,重绘开销并不
 划算。
 
-- **红灯随输入清除**:一旦你响应了,下一次 `UserPromptSubmit` 就会写入
+- **红灯随回应清除**:你发出下一条消息,或批准的工具调用跑完,就会写入
   `working`,该会话在挂件下一次轮询时就会退出红灯的统计范围。
 - **任何一盏灯都会随会话关闭而清除**:`SessionEnd`(见
   [`event-schema.md`](event-schema.md)"`SessionEnd`——删除 sid 文件")会
@@ -146,25 +143,29 @@ sid 文件的 `reason` 字段(见 [`event-schema.md`](event-schema.md)"reason")
 - **黄灯在新提示词出现或过期之前一直保持**:没有基于挂钟时间的自动衰减。
   一个 `bg_done` 会话会一直保持常亮,直到它要么离开 `bg_done`(一次新的
   `UserPromptSubmit` 把它翻回 `working`),要么过期(`stale_minutes`,不再
-  计入任何灯的统计),要么被丢弃(`drop_minutes`,文件被删除)。因此,一次
-  你不在场时的完成事件永远不会悄无声息地消失。特别值得一提的是,这也包括
+  计入任何灯的统计),要么被丢弃(`drop_minutes`,文件被删除)。熄灭之后,
+  进程仍存活的会话还留在[注意力队列](attention-queue.md)里。特别值得一提的是,这也包括
   Claude Code 自身那条空闲的"等待输入" `Notification`,它大约在回合真正
   空闲 60 秒左右触发——如果没有 hook 里"检查当前状态是否已是 `bg_done`"
   这道防线(见上文状态转换表),那条通知会在后台完成之后悄悄把黄灯打回红灯;
   现在 hook 在这种情况下会保持 sid 文件不变。
-- **子任务运行期间保持绿灯**:`SubagentStart` 无论主回合是否已经结束,都
-  会产生 `working`——所以哪怕你已经不再盯着,一个仍在后台运行的子任务也会
+- **子任务运行期间保持绿灯**:`SubagentStart` 无论主回合是否已经结束都会
+  写 `working`(会话正在等你时除外)——所以哪怕你已经不再盯着,一个仍在后台运行的子任务也会
   让绿灯保持点亮,而不是黄灯,直到它真正完成为止。
 - **后台完成点亮黄灯**:当*最后一个*仍在运行的子任务完成、而此时主回合
-  已经结束,该会话会直接切换为 `bg_done`(黄)——也就是"我离开的时候它
+  已经结束、没有其他后台任务、会话也不是 `waiting` 或 `idle` 时,它会直接切换为 `bg_done`(黄)——也就是"我离开的时候它
   完成了"这个信号。
 
-**单行上下文标签**:显示优先级最高的触发会话的 `who — task`(状态优先级
-为 `waiting` > `bg_done` > `working`,即 红 > 黄 > 绿),这样被召唤时你就
+**单行上下文标签**:显示优先级最高的触发会话的 `name — task`(没有
+`name` 时用 `who`;状态优先级为 `waiting` > `bg_done` > `working`,紧急的
+`waiting` 又先于 `phase_done`),这样被召唤时你就
 知道该去哪个终端,例如 `nikita #a1b2 — traffic-light widget`。截断到约 60
 个字符。无任何活跃会话时为空(`Beacon — idle`)。浮窗挂件默认只显示三盏灯——
 没有内嵌文字,保持紧凑——把这行标签作为悬停提示(tooltip)展示,而不是常驻
 标签。
+
+悬停提示显示会话名、它在等什么、共有几个会话;会话在另一台机器上时名称后附主机名。
+托盘图标用系统自带的单行提示。
 
 **防抖**:每盏灯*显示*的效果只有在新计算出的值连续保持为最新观测值达到
 `debounce_ms` 之后才会更新——一次快速的原始值翻转(例如两次轮询恰好碰上
@@ -189,21 +190,27 @@ hook 的读-合并-写过程)不会让灯出现可见的闪烁。
 删除)——即便这个会话其实还在真实、持续地运行。它真正的"结束信号"是 hook
 的 `Stop` 事件,从来都不是一个超时。
 
-**修法**:`working` 状态不再用 `stale_minutes`/`drop_minutes` 这两个短
-cutoff 判定"是否还算活跃"/"是否该删文件"——它改用一个独立、宽松得多的安全
-上限 `working_max_minutes`(默认 720 分钟 = 12 小时;0 = 永不过期)。`waiting`
-和 `bg_done` 不受影响,因为它们本来就是"在等 Evan"的状态——如果真的被
-放弃了,理应仍然按原来的短 cutoff 清除。这个区分统一实现在
-`windows/beacon-widget/Staleness.cs` 里,被三个消费点共用:`SessionStore.Load`
-(本地目录模式的"删文件"判定)、`SessionStore.FilterFresh`(HTTP 多源模式,
-只过滤、从不删除)、`LampReducer.Reduce`("是否计入灯"的活跃判定)——三处
-共用同一份判断逻辑,不会出现"这里按 working 特殊对待、那里没有"的不一致。
-本地目录模式和 HTTP 多源消费模式都走这同一份 `Staleness` 逻辑。
+**规则**:统一在 `windows/beacon-widget/Staleness.cs`,`SessionStore` 和
+`LampReducer` 共用,本地目录模式与 HTTP 模式也共用:
+
+| 会话 | 灯何时熄灭 | 何时从挂件(含队列)消失 |
+|---|---|---|
+| `working` | `working_max_minutes`(默认 720 分钟;0 = 永不) | 同左;`alive` 时不消失 |
+| 紧急的 `waiting`,且 `alive` | 不熄灭,直到你回应 | 会话关闭时 |
+| 其他 `waiting` / `bg_done`,且 `alive` | `stale_minutes` | 会话关闭时 |
+| `waiting` / `bg_done` / `idle`,没有 `alive` | `stale_minutes`(`idle` 本就不亮) | `drop_minutes` |
+
+`alive` 由 `beacon-serve` 在确认进程存活后加上(见
+[`serve.md`](serve.md)"pid 存活性回收器")。**file 模式没有 `alive`**,所以
+等你的红灯在那里仍会按 `stale_minutes` 熄灭。
+
+`phase_done` 即使存活也会熄灭,是因为每个开着的会话最终都停在这个状态,全部
+常亮就等于没有信号。
 
 **生产者侧的配套修复(保活)**:光是把 cutoff 放宽还不够——见
 `adapters/claude/README.md`"Keep-alive"一节:`PreToolUse`/`PostToolUse`
 两个 Claude Code 事件现在也绑定到共享引擎的 `touch` 操作,在每次工具调用前后
-重新盖 `ts` 戳(只动 `ts`,绝不改变 `state`),这样一次真正忙碌(在不断调用
+重新盖 `ts` 戳,这样一次真正忙碌(在不断调用
 工具)的长回合根本不需要依赖 `working_max_minutes` 这个安全网就能保持
 新鲜——`working_max_minutes` 因此只会在 hook 真的崩溃/`Stop` 从未触发的
 极端情况下才起作用。
@@ -213,7 +220,7 @@ cutoff 判定"是否还算活跃"/"是否该删文件"——它改用一个独�
 (`kill -9`),它依然没有机会触发 `SessionEnd`——不修的话,这个会话会一直停
 在 `working`(绿灯),直到 `working_max_minutes` 那个完整的窗口期用完为止,
 哪怕此刻什么都没在跑。`serve/beacon_serve.py` 不再依赖那个安全网慢慢兜底,
-而是立刻捕捉这种情况:一旦发现某条 `working` 记录的 owning 进程已经死亡、变
+而是立刻捕捉这种情况:一旦发现某条记录(不论状态)的 owning 进程已经死亡、变
 成僵尸、停止/挂起,或者被一个不相关的进程复用了(通过 `pid`/`pid_start` 判
 断,这两个字段只由 Linux/WSL 上的 `hook.sh` 写入——见
 [`event-schema.md`](event-schema.md)"pid"/"pid_start"以及
@@ -263,21 +270,15 @@ Evan 要的"有事发生但颜色没变"的确认信号。
 
 ### 红灯升级(red-escalation)
 
-一个 `waiting`(红)会话如果无人理会的时间超过 `red_escalate_minutes`
+一个紧急的 `waiting` 会话(权限、提问、决策;不含 `phase_done`)如果无人理会的时间超过 `red_escalate_minutes`
 (默认 `5` 分钟,`0` = 关闭),它的闪烁会"升级"一级——变得更亮更醒目
 (`BeaconConfig.Brighten`,红灯点亮色朝白色方向提亮),而不是无限循环地
 越来越夸张——**只升级这一级**,到此为止,不会持续加码到令人烦躁的地步。
 
-计时基准**不是**记录本身的 `ts`,而是挂件自己的"首次观测到该会话进入
-`waiting`"时钟。原因:共享引擎(`adapters/_lib/beacon_adapter_engine.py`,
-`adapters/claude/hook.sh`/`hook.ps1` 最终都会调用到它)的 `write_sid()` 在
-*每一次*写入时都会无条件把 `ts` 刷新为当前时间——包括一次空闲的 `Notification`
-在会话已经是 `waiting` 的情况下重新确认"还是 waiting"这种写入。如果直接用
-`ts` 做"进入等待多久了"的基准,这类重复确认会不断把计时器清零,导致会话
-可能永远都升级不了。挂件因此改为逐 `(host, sid)` 自己记录"第一次看到这个
-会话处于 `waiting`"的时间;一旦该会话离开 `waiting`,这条记录就会被清除
-(见 `LampEffectsState.PruneMissing`),下次再进入 `waiting` 就是一个全新的
-计时起点,而不是接着算。
+计时基准**不是**记录的 `ts`:每次写入都会刷新 `ts`,保活也算,用它计时可能永远升级
+不了。挂件按 `(host, sid)` 自己记下第一次看到该会话处于紧急状态的时间;会话不再紧急
+(已回应,或变为 `phase_done`)时清除(见 `LampEffectsState.PruneMissing`),下次等待
+重新计时。
 
 - 配置项:`red_escalate_minutes`(默认 `5`;`0` = 关闭)。
 - 同时应用在**浮窗挂件和两种托盘样式**上——只是把"点亮"色换成一个更亮的
@@ -607,9 +608,11 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 
 ## 设置菜单
 
-右键点击浮窗**或**托盘图标都会弹出同一个菜单,并且会在你点击的位置打开——
-浮窗自己的位置,或者托盘/光标所在的位置,绝不是固定在屏幕的某个角落:
+**左键**单击浮窗或托盘图标打开[注意力队列](attention-queue.md);拖动浮窗仍是
+移动位置。**右键**打开设置菜单,位置就在你点击的地方。菜单与队列共用一套深色
+圆角样式(`MenuTheme.cs`):
 
+- **Lamp guide**——打开队列窗口并展开灯语说明
 - **Mode**——Floating / Tray / Both(单选形式;实时切换,持久化写回
   `config.json`)
 - **Tray Style**——Combined / Separate(单选形式;只有在 Mode 为 Tray 或
@@ -629,6 +632,8 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
   每一项的标签还会在每次轮询时被加上一个 source 健康度小图标 + 距上次成功
   过去多久(v2 wrap-up Pass C——见上文"挂件边框健康度"):`✓` 可达、`⏱`
   正在超时、`✗` 已宕机;被禁用的条目不加任何图标
+- **Language · 语言**——跟随系统 / 中文 / English(实时切换,以 `language` 持久化写回
+  `config.json`),作用于菜单、队列、悬停提示和灯语说明。本文用英文菜单名
 - **Open config…**——用操作系统默认编辑器打开 `config.json`(如果文件还
   不存在,会先写入完整的带注释模板——见 [`config.md`](config.md)）
 - **Reload config**——重新读取 `config.json` 并立即应用(轮询/闪烁间隔、
@@ -651,9 +656,9 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
   而 `BeaconConfig` 的 `colors.*` 配置项是按灯命名的(`red`/`amber`/`green`/
   `off`),不是按状态命名,所以重新设置某盏灯的颜色永远不会意味着改变触发
   它的条件。
-- **默认紧凑,悬停才显示上下文。** 浮窗挂件只显示三盏灯,尺寸贴合灯排自身
-  测量出的内容——没有内嵌标签,窗口也就永远不需要变宽。单行的 `who — task`
-  上下文改用原生 WPF 的 `ToolTip` 呈现,悬停即可看到。
+- **默认紧凑,悬停或单击才显示上下文。** 浮窗挂件只显示三盏灯,尺寸贴合灯排自身
+  测量出的内容——没有内嵌标签,窗口也就永远不需要变宽。单行的 `name — task`
+  上下文用原生 WPF 的 `ToolTip` 呈现;全部会话在单击打开的队列里。
 - **窗口尺寸显式设置,而非通过 `SizeToContent`。** 在这种具体的窗口形态下
   (`WindowStyle.None` + `AllowsTransparency=true`,且是 PerMonitorV2 DPI
   感知),WPF 的 `SizeToContent.WidthAndHeight` 会产生一个明显比自身测量内容
@@ -720,15 +725,11 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
   计算出来的,而不是要求在 `config.json` 里再单独提供三种"变暗"颜色——
   这样一套自定义的 `colors.*` 配色方案(见 [`config.md`](config.md))就能
   自动获得匹配的 tinted 灭灯样式,不需要额外维护任何东西去保持同步。
-- **三种状态(`working`/`waiting`/`bg_done`)而不是两种。** 按主会话追踪
-  一个活跃子任务计数,让 hook 能区分"主回合结束且没有任何任务在跑"
-  (`waiting`,红)、"还有子任务在跑"(`working`,绿)与"你离开的时候最后一个
-  子任务刚完成"(`bg_done`,黄)。`Notification` 把这个计数与 `main_turn`
-  结合起来判断:一次真正的回合中输入/权限请求(`main_turn == working`)
-  永远是 `waiting`(红),不论计数是多少——此刻卡住的是主回合本身,而不是
-  子任务。只有当 `main_turn` 已经 `ended` 时,计数才用来区分"子任务仍在
-  忙碌时的一次空闲提醒"(保持 `working`,不误报红灯)与"确实空闲、轮到你了"
-  (`waiting`)。完整规范见上文的状态机。
+- **后台完成单独成一种状态。** 把 `bg_done`(黄)和 `waiting`(红)分开,你离开时
+  完成的后台任务才不会显示成"有人在等你"。
+- **闪烁只留给要你回答的事。** 回合正常结束也会亮红灯,但只是常亮;权限、提问和
+  决策才闪烁并升级。两者都闪的话,闪烁就不再说明问题。
+- **`idle` 不点灯。** 已声明全部完成的会话不需要注意,只在队列里列为可以关闭。
 - **挂件会记住你拖动到的位置。** 浮窗挂件在拖动结束时把位置持久化写入
   `config.json`(`window_x`/`window_y`),下次启动时恢复——详见
   [`config.md`](config.md)中的"窗口位置"一节。首次运行的默认停靠边距是
@@ -775,7 +776,7 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 | # | 事件 | `main_turn` | 活跃计数 | 写入的 `state` | 点亮的灯 |
 |---|-------|-------------|---------------|------------------|----------|
 | 1 | `UserPromptSubmit` | working | 0 | `working` | 绿 |
-| 2 | `Stop` | ended | 0 | `waiting` | 红 |
+| 2 | `Stop`(无收尾标记) | ended | 0 | `waiting` / `phase_done` | 红(常亮) |
 | 3 | `UserPromptSubmit`(你回应了) | working | 0 | `working` | 绿(清除红灯) |
 
 再看一次回合中的权限提示:
@@ -783,8 +784,9 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 | # | 事件 | `main_turn` | 活跃计数 | 写入的 `state` | 点亮的灯 |
 |---|-------|-------------|---------------|------------------|----------|
 | 1 | `UserPromptSubmit` | working | 0 | `working` | 绿 |
-| 2 | `Notification`(需要权限) | working | 0 | `waiting` | 红 |
-| 3 | `Stop`(回合最终结束) | ended | 0 | `waiting` | 红(不变) |
+| 2 | `Notification`(需要权限) | working | 0 | `waiting` / `permission` | 红(闪烁) |
+| 3 | `PostToolUse`(批准的调用跑完) | working | 0 | `working` | 绿 |
+| 4 | `Stop`(回合结束,无收尾标记) | ended | 0 | `waiting` / `phase_done` | 红(常亮) |
 
 再看一次真正的回合中权限请求,同时子任务仍在运行(本节要说明的修复点——
 这里必须显示红灯:此刻主回合本身正卡在等用户响应,无论后台子任务当下在做
@@ -794,9 +796,10 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 |---|-------|-------------|---------------|------------------|----------|
 | 1 | `UserPromptSubmit` | working | 0 | `working` | 绿 |
 | 2 | `SubagentStart` | working | 1 | `working` | 绿 |
-| 3 | `Notification`(需要权限,子任务仍在跑) | working | 1 | `waiting` | 红——`main_turn == working` 胜过子任务计数 |
-| 4 | `SubagentStop`(子任务完成) | working | 0 | `working` | 绿 |
-| 5 | `Stop`(回合最终结束) | ended | 0 | `waiting` | 红(不变) |
+| 3 | `Notification`(需要权限,子任务仍在跑) | working | 1 | `waiting` / `permission` | 红(闪烁) |
+| 4 | `SubagentStop`(子任务完成) | working | 0 | 不变 | 红(仍在等你,子任务完成不改变这一点) |
+| 5 | `PostToolUse`(批准的调用跑完) | working | 0 | `working` | 绿 |
+| 6 | `Stop`(回合结束,无收尾标记) | ended | 0 | `waiting` / `phase_done` | 红(常亮) |
 
 再看一次在回合已经结束*之后*才触发的空闲"等待输入"提醒,此时子任务仍在
 运行(此前那个误报修复在这里同样成立——灯必须保持绿色而不是翻红,因为这
@@ -809,7 +812,7 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
 | 3 | `Stop`(主回合结束,子任务仍在跑) | ended | 1 | `working` | 绿 |
 | 4 | `Notification`(空闲,子任务仍在跑) | ended | 1 | `working` | 绿(保持点亮——**不是**红灯) |
 | 5 | `SubagentStop`(子任务完成) | ended | 0 | `bg_done` | 黄 |
-| 6 | `Notification`(空闲,此刻什么都没在跑) | ended | 0 | `waiting` | 红 |
+| 6 | `Notification`(空闲,此刻什么都没在跑) | ended | 0 | 不变 | 黄(空闲提醒不会清除它) |
 
 ## 未来可能的增强
 
@@ -817,9 +820,3 @@ alpha 通道的 `background_opacity` 配置项,彻底消除了这个问题:灯�
   与正常完成一视同仁(同样写 `bg_done`,黄灯)。为失败的后台子任务设计一个
   独立的信号(例如专门的红色/等待条件)是一个合理的未来增强方向,目前尚未
   实现。
-- **挂件消费 `reason`**:sid 文件的 `reason` 字段(见上文"`reason`:限定
-  一个会话*为什么*是 `waiting`")两个 hook 变体都已经在写,但 `LampReducer`
-  尚未读取——为"permission"和"phase_done"这两种 `waiting` 分别做出不同的
-  悬停标签,或是略有区别的红灯效果,是一个合理的未来增强方向,目前尚未
-  实现。
-</content>

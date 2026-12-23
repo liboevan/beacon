@@ -96,8 +96,9 @@ see [`install.en.md`](install.en.md) "Producer install" and
 
 ## The protocol (the one thing to standardize/version)
 
-The per-session record, v1-compatible plus two identifier fields added for
-extensibility:
+The core of the per-session record: v1's fields plus two identifiers. Later
+additive fields (`reason`, `ask`, `since`, `name`, `pid`, ...) are listed in
+[`event-schema.en.md`](event-schema.en.md), the full field reference:
 
 ```json
 {
@@ -106,7 +107,7 @@ extensibility:
   "host": "pc-wsl",
   "who": "nikita #a1b2",
   "task": "traffic-light widget",
-  "state": "working|waiting|bg_done",
+  "state": "working|waiting|bg_done|idle",
   "ts": 1737000000,
   "cwd": "/home/dev/projects/myrepo",
   "msg": "optional last-assistant snippet"
@@ -118,7 +119,7 @@ extensibility:
 | `sid` | Session id (v1 field, unchanged — see [`event-schema.en.md`](event-schema.en.md)) |
 | `source` | **New.** The agent tool that produced this record: `claude` \| `mimo` \| `opencode` \| … |
 | `host` | **New.** The machine identifier that produced this record (e.g. `pc-wsl`, `laptop`, `nuc`) |
-| `who` / `task` / `state` / `ts` / `cwd` / `msg` | Identical to v1, same meaning (see [`event-schema.en.md`](event-schema.en.md)) |
+| `who` / `task` / `state` / `ts` / `cwd` / `msg` | From v1; `state` has since gained `idle` (see [`event-schema.en.md`](event-schema.en.md)) |
 
 `beacon-serve` and the widget only handle/display data per this protocol —
 adding a new tool just means adding an adapter that emits the same protocol;
@@ -128,8 +129,8 @@ group/tag/extend by, with no changes to the widget's own code.
 **v1 → v2 compatibility**: `source`/`host` are additive fields. Older
 records that don't carry them are handled back-compat — missing values are
 defaulted or derived in place (e.g. `source` defaults to `claude`, `host`
-defaults to the local hostname or `localhost`); the rest of the protocol
-matches v1 field-for-field.
+defaults to the local hostname or `localhost`); every later
+field is optional in the same way.
 
 ## beacon-serve
 
@@ -144,15 +145,12 @@ matches v1 field-for-field.
   boundary at that point (no IP allowlist). Overridable at install time via
   `BEACON_SERVE_HOST` if you want a given install to stay loopback-only.
   See [`serve.en.md`](serve.en.md) "Binding" for the full security note.
-- **Read-only**. `beacon-serve` itself never writes or deletes anything in
-  the sessions directory. File cleanup (`drop_minutes`) is actually done by
-  the WIDGET's `SessionStore.Load` (the local-dir consumer, `deleteExpired:
-  true`) — the producer/adapter side (the hook) never deletes a session file
-  based on age, it only ever writes/updates one. A source machine with no
-  local widget ever polling it in local-dir mode (e.g. a headless NUC
-  running only `beacon-serve`) therefore has nothing pruning its old session
-  files today — a future producer-side GC is a separate, not-yet-implemented
-  concern.
+- **Read-only**. `beacon-serve` itself never writes or deletes anything in the
+  sessions directory. Leftover session files are collected on the producer side by
+  `hook.sh` (see [`event-schema.en.md`](event-schema.en.md) "Internal hook
+  bookkeeping"); in local-dir mode the widget's `SessionStore.Load` also applies
+  `drop_minutes`. A headless host with no widget is cleaned up too, as long as
+  `hook.sh` still runs there.
 - **Transport: HTTP polling first.** The widget does a `GET` against each
   source on a fixed interval. Rationale (with the numbers): payload is
   <1KB, request rate is a few req/s, latency of at most one poll interval
@@ -265,4 +263,3 @@ phases.
     widget, no protocol change needed).
   - A hardware signal light (mapping the 3-state status to a physical
     indicator instead of only a Windows software widget).
-</content>
