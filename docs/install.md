@@ -233,8 +233,20 @@ bash /path/to/beacon/install/install-adapter.sh claude
 
 1. 校验 `adapters/claude/install.sh` 在这个仓库里存在(`<tool>` 缺失或未知会打印用法 + 当前仓库里可用的工具列表,非零退出)。
 2. 把共享的 `adapters/_lib/*` 拷贝/刷新进 `$BEACON_HOME/bin/adapters/_lib/`。
-3. 把 `adapters/claude/hook.*`(`hook.sh`、`hook.ps1`)拷贝进 `$BEACON_HOME/bin/adapters/claude/`。
+3. 把 `adapters/claude/hook.*`(`hook.sh`、`hook.py`、`hook.ps1`)和 `translate.py` 拷贝进 `$BEACON_HOME/bin/adapters/claude/`。
 4. 跑 `adapters/claude/install.sh`(带上 `$BEACON_INSTALLED_ADAPTER_DIR` 指向刚装好的目录)——把 hook 绑定重新指向安装路径,绑定全部 8 个事件:与手动粘贴/`--dev` 同样的合并/备份/幂等保证(不清空事件、不动其他 hook、备份 settings.json、对已有非 Beacon 绑定只警告不改动),外加一条:如果检测到**这个仓库自己**旧的 hook 绑定、pre-v2 的 `hook/beacon-hook.sh` 路径,或更早一次安装留下的绑定,会把它**替换**成新的安装路径绑定,而不是让两者同时存在、造成重复写入/重复 toast。
+
+**本机有 `beacon-serve` 时更快的方式:HTTP hook。**
+
+```bash
+bash /path/to/beacon/install/install-adapter.sh claude --http
+```
+
+它把同样的 8 个事件绑定成 Claude Code 的 `type: "http"` hook,发给 `beacon-serve`
+的本机 ingest listener,替换掉 command 绑定。每个事件不再启动进程(实测每个事件不到
+1 ms,command hook 约 18 ms),写出的记录相同。代价:`beacon-serve` 必须在本机运行。
+它不在线时灯不更新,而且 Claude Code 在每个事件上等 2 秒。不带 `--http` 再跑一次即可
+换回;每次运行都会替换掉另一种绑定。见 [`serve.md`](serve.md)"Ingest"。
 
 如果这台主机还跑另一个 agent 工具,对那个工具再跑一次
 `install-adapter.sh <tool>` 即可,互不影响。
@@ -797,16 +809,19 @@ beacon/
 │   │   ├── beacon-adapter.sh    bash 版共享库(win-profile 解析、sessions_dir/config_path 解析、调用共享引擎、发 toast)
 │   │   ├── beacon-adapter.ps1   PowerShell 版共享库(函数 Invoke-BeaconAdapterEvent)
 │   │   ├── beacon_adapter_engine.py   状态机引擎——sid 文件原子读-合并-写、working/waiting/bg_done/idle 状态机;只认归一化 envelope,不认识任何具体工具
+│   │   ├── beacon_host.py       Python 生产者共用的主机侧功能:日志、Windows profile 查找、sessions 目录、toast
 │   │   └── focus-pane.sh           在 zellij 里切到指定 pane,供挂件跳转调用
 │   ├── claude/                   Claude Code 的 adapter
-│   │   ├── hook.sh              WSL 端——把 Claude Code 的 8 个事件翻译成 envelope,唯一存放 Claude quirks(`<task-notification>` 忽略规则等)的地方
+│   │   ├── hook.sh              WSL 端——settings.json 绑定的文件;启动 hook.py
+│   │   ├── hook.py              每个事件一个进程:payload -> translate.py -> engine -> sid 文件(+ toast)
+│   │   ├── translate.py         把 Claude Code 的 8 个事件翻译成 envelope,唯一存放 Claude quirks(`<task-notification>` 忽略规则等)的地方;beacon-serve 的 ingest 也加载它
 │   │   ├── hook.ps1             原生 Windows 端——同样的 8 个事件,规则停留在较早版本(见 docs/event-schema.md)
 │   │   ├── install.sh           WSL 端 settings.json 绑定(生产模式由 install-adapter.sh 驱动;--dev 直接绑定仓库路径,不会自动运行)
 │   │   ├── uninstall.sh         反向操作
 │   │   └── README.md            Claude 的事件->op 映射 + quirks
 │   └── TEMPLATE.md               给新工具写 adapter 的指南 + 最小骨架
 ├── serve/                         v2 Phase 1(已实现,见 docs/serve.md)
-│   ├── beacon_serve.py           只读 HTTP 服务:暴露一台生产者主机的本地 sessions 目录,GET /sessions,bearer token 鉴权,纯 Python 3 标准库
+│   ├── beacon_serve.py           HTTP 服务:只读地暴露一台生产者主机的本地 sessions 目录(GET /sessions,bearer token 鉴权),并在只限本机的 listener 上接收本机自己的事件(POST /event/claude);纯 Python 3 标准库
 │   └── run-beacon-serve.sh       薄封装启动脚本
 ├── install/                       2026-07 wrap-up:serve 与 adapter 分开安装(见上文"生产者安装")——把生产者栈从仓库拷贝到稳定的 $BEACON_HOME 安装目录,替代直接绑定/运行仓库路径
 │   ├── install-serve.sh          只装 beacon-serve(与工具无关,一台主机一次):拷贝运行时文件到 $BEACON_HOME/bin/、生成 token、写 systemd 用户单元;上线步骤只打印,不自动执行

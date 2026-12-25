@@ -82,6 +82,11 @@ hook(WSL 用 `adapters/claude/hook.sh`,原生 Windows 用 `adapters/claude/hook.
 
 上表描述 `hook.sh`。`hook.ps1` 的差异见下文"两个 hook 变体的对等关系"。
 
+在 WSL / Linux 上,事件经两种方式之一到达这套规则,结果相同:作为 command hook
+(`hook.sh` 启动 `hook.py`,每个事件一个进程),或作为 `type: "http"` hook 发给
+`beacon-serve` 的本机 ingest listener(每个事件不启动进程;见
+[`serve.md`](serve.md)"Ingest")。两者都运行 `adapters/claude/translate.py` 和共享 engine。
+
 `session_id` 始终是**主**会话的 id,即便在 `SubagentStart`/`SubagentStop`
 事件里也是如此——hook 正是靠这个来给自己的内部每会话记录建立索引(详见
 [`lamp-semantics.md`](lamp-semantics.md)的状态机)。`SubagentStart`/

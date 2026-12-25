@@ -67,6 +67,21 @@ with open(path) as f:
 hooks = cfg.get("hooks", {})
 removed_any = False
 
+
+def is_this_install(h):
+    # The command binding, with or without the BEACON_INGEST_URL prefix that
+    # `install.sh --relay` adds.
+    cmd = h.get("command") if isinstance(h, dict) else None
+    return isinstance(cmd, str) and (cmd == beacon_cmd or cmd.endswith(" " + beacon_cmd))
+
+
+def is_http_binding(h):
+    # What `install.sh --http` writes: an HTTP hook to beacon-serve's ingest.
+    url = h.get("url") if isinstance(h, dict) else None
+    return isinstance(h, dict) and h.get("type") == "http" and isinstance(url, str) and url.endswith("/event/claude")
+
+
+
 for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse", "SessionEnd"):
     groups = hooks.get(event)
     if not isinstance(groups, list):
@@ -74,7 +89,7 @@ for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "Suba
     new_groups = []
     for g in groups:
         hook_list = g.get("hooks", [])
-        kept = [h for h in hook_list if h.get("command") != beacon_cmd]
+        kept = [h for h in hook_list if not is_this_install(h) and not is_http_binding(h)]
         if len(kept) != len(hook_list):
             removed_any = True
         if kept:

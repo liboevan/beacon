@@ -261,8 +261,23 @@ What it does (full detail in the script's own comments):
 
 1. Validates `adapters/claude/install.sh` exists in this repo (a missing/unknown `<tool>` prints usage + the list of tools available in this repo, non-zero exit).
 2. Copies/refreshes the shared `adapters/_lib/*` into `$BEACON_HOME/bin/adapters/_lib/`.
-3. Copies `adapters/claude/hook.*` (`hook.sh`, `hook.ps1`) into `$BEACON_HOME/bin/adapters/claude/`.
+3. Copies `adapters/claude/hook.*` (`hook.sh`, `hook.py`, `hook.ps1`) and `translate.py` into `$BEACON_HOME/bin/adapters/claude/`.
 4. Runs `adapters/claude/install.sh` (with `$BEACON_INSTALLED_ADAPTER_DIR` set to the directory just installed) — retargets the hook binding to the installed path across all 8 events: same merge/backup/idempotent guarantees as the manual paste-in/`--dev` (never clobbers an event, never touches another hook, backs up settings.json, warns without touching an unrelated existing binding), plus one addition: if it detects an *existing* Beacon binding — this repo's own path, the pre-v2 `hook/beacon-hook.sh` path, or a previous install's path — it **replaces** it with the new installed-path binding instead of leaving both in place (which would double-write/double-toast).
+
+**Faster on a host that runs `beacon-serve`: HTTP hooks.**
+
+```bash
+bash /path/to/beacon/install/install-adapter.sh claude --http
+```
+
+This binds the same 8 events as Claude Code `type: "http"` hooks that post to
+`beacon-serve`'s local ingest listener, in place of the command bindings. No
+process starts per event (under 1 ms per event measured, against about 18 ms
+for the command hook), and the records are the same. The cost: `beacon-serve`
+must be running on this host. While it is down the lamps do not update and
+Claude Code waits 2 seconds on every event. Run the command without `--http`
+to switch back; each run replaces the other kind of binding. See
+[`serve.en.md`](serve.en.md) "Ingest".
 
 If this host also runs another agent tool, run `install-adapter.sh <tool>`
 again for that tool — independent of any other tool already installed.
@@ -882,16 +897,19 @@ beacon/
 │   │   ├── beacon-adapter.sh    bash shared library (win-profile resolution, sessions_dir/config_path resolution, calling the shared engine, firing toasts)
 │   │   ├── beacon-adapter.ps1   PowerShell shared library (function Invoke-BeaconAdapterEvent)
 │   │   ├── beacon_adapter_engine.py   the state-machine engine -- sid-file atomic read-merge-write, the working/waiting/bg_done/idle state machine; only understands the normalized envelope, knows nothing about any specific tool
+│   │   ├── beacon_host.py       host plumbing for the Python producers: logs, Windows profile lookup, sessions dir, toast
 │   │   └── focus-pane.sh           focuses a given zellij pane, called by the widget to jump
 │   ├── claude/                   the Claude Code adapter
-│   │   ├── hook.sh              WSL side -- translates Claude Code's 8 events into the envelope, the ONLY place Claude-specific quirks live (the `<task-notification>` ignore rule, etc.)
+│   │   ├── hook.sh              WSL side -- the file settings.json binds; starts hook.py
+│   │   ├── hook.py              one process per event: payload -> translate.py -> the engine -> sid file (+ toast)
+│   │   ├── translate.py         Claude Code's 8 events -> the envelope, the ONLY place Claude-specific quirks live (the `<task-notification>` ignore rule, etc.); also loaded by beacon-serve's ingest
 │   │   ├── hook.ps1             native-Windows side -- same 8 events, earlier rules (see docs/event-schema.md)
 │   │   ├── install.sh           WSL-side settings.json binding (production mode driven by install-adapter.sh; --dev binds straight to the repo path, NOT auto-run)
 │   │   ├── uninstall.sh         reverses it
 │   │   └── README.md            Claude's event->op mapping + quirks
 │   └── TEMPLATE.md               guide + minimal skeleton for writing a new tool's adapter
 ├── serve/                         v2 Phase 1 (implemented, see docs/serve.en.md)
-│   ├── beacon_serve.py           read-only HTTP service: exposes one producer host's local sessions dir, GET /sessions, bearer-token auth, Python 3 stdlib only
+│   ├── beacon_serve.py           HTTP service: exposes one producer host's local sessions dir read-only (GET /sessions, bearer-token auth) and takes this host's own events on a local-only listener (POST /event/claude); Python 3 stdlib only
 │   └── run-beacon-serve.sh       thin launcher script
 ├── install/                       2026-07 wrap-up: serve and adapters install separately (see "Producer install" above) -- copies the producer stack out of the repo into a stable $BEACON_HOME install dir, instead of binding/running the repo path directly
 │   ├── install-serve.sh          installs beacon-serve only (tool-agnostic, once per host): copies runtime files into $BEACON_HOME/bin/, generates a token, writes the systemd user unit; go-live steps only printed, never auto-run

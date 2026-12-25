@@ -124,11 +124,22 @@ and the widget side of this same fix (`working_max_minutes`) in
 
 ## Files
 
-- `hook.sh` / `hook.ps1` -- the adapter itself (thin; see the header comment
-  in each for exactly what it does).
+- `translate.py` -- Claude Code's payload -> the normalized envelope. The one
+  place this tool's field names and quirks are read.
+- `hook.sh` -> `hook.py` -- the command hook: one `python3` process per event
+  that runs `translate.py` and the shared engine. `hook.sh` is the file
+  `settings.json` binds.
+- `hook.ps1` -- the native-Windows hook (earlier rules, see above).
 - `install.sh` / `uninstall.sh` -- WSL-only binding logic (production mode,
   driven by `install/install-adapter.sh claude`; `--dev` mode for direct
-  repo-path iteration -- see each script's header). Native-Windows binding
+  repo-path iteration; `--http` to bind HTTP hooks instead of commands -- see
+  each script's header).
+
+With `--http`, Claude Code posts each event to `beacon-serve`'s local ingest
+listener, which loads `translate.py` and the engine itself; no process starts
+per event. The session's pid, name and pane then come from Claude Code's
+session registry instead of the hook's own process (`RegistryFacts` against
+`HookFacts` in `translate.py`). See `docs/serve.en.md` "Ingest". Native-Windows binding
   stays at `windows/install-hook.ps1`/`windows/uninstall.ps1` (unchanged
   location, now pointed at `adapters/claude/hook.ps1`).
 

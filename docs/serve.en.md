@@ -22,7 +22,9 @@
 
 ## What it is
 
-A read-only, Python 3 stdlib-only (zero dependencies) HTTP server: it reads
+A Python 3 stdlib-only (zero dependencies) HTTP server. On a second,
+local-only listener it can also take this host's own hook events (see
+"Ingest"). Toward consumers it is read-only: it reads
 a Beacon producer's local sessions directory (the per-session JSON files the
 hook writes — see [`event-schema.en.md`](event-schema.en.md)) and exposes
 the current records over one endpoint. Runs on WSL, native Linux, and a
@@ -83,10 +85,56 @@ LAN), entirely out of scope for `beacon-serve` and its installer.
 
 ## Read-only
 
-This process **never** writes to or deletes anything in the sessions directory.
-Cleanup happens elsewhere: `hook.sh`'s garbage collection (see
-[`event-schema.en.md`](event-schema.en.md) "Internal hook bookkeeping") and, in
-local-dir mode, the widget's `SessionStore.Load(..., deleteExpired: true)`.
+Nothing a consumer sends can write to or delete anything in the sessions
+directory: the listener described above only reads. Cleanup happens elsewhere:
+the engine's garbage collection (see [`event-schema.en.md`](event-schema.en.md)
+"Internal hook bookkeeping") and, in local-dir mode, the widget's
+`SessionStore.Load(..., deleteExpired: true)`.
+
+The one writer in this service is the ingest listener below, which is a
+separate listener that only this machine can reach.
+
+## Ingest
+
+A second listener takes this host's own Claude Code events, so that no process
+has to be started per event:
+
+```
+POST http://127.0.0.1:7692/event/claude      body: the hook's JSON input
+```
+
+Claude Code sends it from a `type: "http"` hook
+(`install/install-adapter.sh claude --http` writes the 8 bindings). The service
+applies the event with the same code the command hook runs,
+`adapters/claude/translate.py` and `adapters/_lib/beacon_adapter_engine.py`,
+loaded from the `adapters/` directory beside it, and writes the same sid file.
+The two paths share the bookkeeping directory too, so a session can move from
+one to the other.
+
+| | Command hook (`hook.sh`) | HTTP hook (ingest) |
+|---|---|---|
+| Per event | one `sh` and one `python3` process | one request to a running process |
+| Measured, idle machine | about 18 ms | under 1 ms |
+| Needs `beacon-serve` on this host | no | yes |
+| While `beacon-serve` is down | unaffected | no lamp updates, and Claude Code waits out the hook's timeout on every event (2 s as installed) |
+| The session's pid, name, pane | from the hook's own process ancestry and environment | from Claude Code's session registry (`~/.claude/sessions/<pid>.json`) and `/proc/<pid>/environ` |
+
+- **Local only.** The listener binds `127.0.0.1`, and that address is not an
+  option. `--ingest-port 0` (or `BEACON_SERVE_INGEST_PORT=0`) turns it off; it
+  is also off when no `adapters/` directory is found.
+- **No token.** Any process of this user could write the sid files directly.
+  A web page open in a browser on this machine is kept out by three checks:
+  the `Host` header must be `127.0.0.1` or `localhost`, the `Content-Type` must
+  be `application/json` (a page cannot send that cross-origin without a
+  preflight, and `OPTIONS` is not answered), and the session id must be a plain
+  file name.
+- **Never an error for a real event.** A well-formed request gets an empty
+  `200` whatever happens while it is applied; failures go to the service's log.
+- **The registry is Claude Code's own format.** If a session is not found
+  there, its record has no `pid`, `name` or jump target; the lamps still work.
+- **Toasts** are fired by the service (it starts `powershell.exe`), on a thread
+  of their own. The level is re-read from the widget's config at most every
+  30 seconds.
 
 ## Pid-liveness reaper
 
@@ -152,7 +200,7 @@ python3 serve/beacon_serve.py --sessions-dir ~/.beacon/sessions --host 127.0.0.1
 # or the thin wrapper script (equivalent, just resolves python3 for you)
 ./serve/run-beacon-serve.sh --sessions-dir ~/.beacon/sessions --token <token>
 
-# see every option
+# see every option (--ingest-port, --adapters-dir, --state-dir among them)
 python3 serve/beacon_serve.py --help
 ```
 

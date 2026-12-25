@@ -97,6 +97,9 @@ SYSTEMD_USER_UNIT_DIR="${SYSTEMD_USER_UNIT_DIR:-$HOME/.config/systemd/user}"
 # "Bind host" header comment above. Override to keep a given install
 # loopback-only or bound to one specific interface.
 BEACON_SERVE_HOST="${BEACON_SERVE_HOST:-0.0.0.0}"
+# Loopback-only listener for this host's own hook events (docs/serve.md
+# "Ingest"); 0 turns it off.
+BEACON_SERVE_INGEST_PORT="${BEACON_SERVE_INGEST_PORT:-7692}"
 
 BIN_DIR="$BEACON_HOME/bin"
 SESSIONS_DIR="$BEACON_HOME/sessions"
@@ -162,12 +165,12 @@ rm -f "$ENV_FILE"
 
 cat >"$UNIT_FILE" <<EOF
 [Unit]
-Description=Beacon serve -- read-only HTTP exposure of this host's Beacon sessions directory
+Description=Beacon serve -- this host's Beacon sessions over HTTP (read-only), plus local hook ingest
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=$PY_BIN $BIN_DIR/beacon_serve.py --sessions-dir $SESSIONS_DIR --token-file $TOKEN_FILE --host $BEACON_SERVE_HOST
+ExecStart=$PY_BIN $BIN_DIR/beacon_serve.py --sessions-dir $SESSIONS_DIR --token-file $TOKEN_FILE --host $BEACON_SERVE_HOST --ingest-port $BEACON_SERVE_INGEST_PORT
 Restart=on-failure
 RestartSec=2
 
@@ -187,6 +190,11 @@ if [ "$BEACON_SERVE_HOST" = "0.0.0.0" ]; then
   echo "  another host (Tailscale/VPN/LAN) is your own network setup, not this script's job."
 fi
 echo
+if [ "$BEACON_SERVE_INGEST_PORT" != 0 ]; then
+  echo "Ingest: 127.0.0.1:$BEACON_SERVE_INGEST_PORT, this machine only. Used when the Claude adapter is"
+  echo "  installed with --http; needs the adapter files under $BIN_DIR/adapters."
+  echo
+fi
 echo "Go live (NOT run automatically -- your call, when you're ready):"
 echo "  systemctl --user daemon-reload"
 echo "  systemctl --user enable --now beacon-serve"

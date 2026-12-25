@@ -64,7 +64,7 @@ cd /path/to/beacon
 | [`docs/install.md`](docs/install.md) | 两种主机拓扑、前置条件、两种拓扑各自的安装/卸载(手动 + 安装脚本)、挂件构建、手动测试、仓库目录结构 |
 | [`docs/event-schema.md`](docs/event-schema.md) | 每会话 JSON 契约、hook 消费的 8 个 Claude Code 事件、toast 通知、两个 hook 变体(bash / PowerShell)的对等关系 |
 | [`docs/architecture-v2.md`](docs/architecture-v2.md) | **v2——多主机、多 agent 工具的下一版架构。Phase 1(`beacon-serve` + adapter 本地写入 + 挂件多 `sources`)和 Phase 2(`beacon-serve` 绑定 `0.0.0.0` + 挂件并发轮询/超时降级/per-source 启用禁用,含 2026-07 wrap-up 的 `adapters/` 分层 + 安装脚本拆分)均已实现,`v2-wrapup` 分支,尚未合并/上线;不再用"Phase N"编号,往后是一份开放的未来候选项清单。** adapter + `beacon-serve` + 多源挂件、协议扩展(`source`/`host`)、可达性、阶段进展 |
-| [`docs/serve.md`](docs/serve.md) | **v2 Phase 1/2(已实现,`v2-wrapup` 分支)。** `beacon-serve`——只读 HTTP 服务参考:端点、鉴权、绑定(已安装服务默认 `0.0.0.0`)、CLI/环境变量、如何接入挂件的 `sources` |
+| [`docs/serve.md`](docs/serve.md) | **v2 Phase 1/2(已实现,`v2-wrapup` 分支)。** `beacon-serve`——HTTP 服务参考:只读端点、只限本机的 hook 事件 ingest、鉴权、绑定(已安装服务默认 `0.0.0.0`)、CLI/环境变量、如何接入挂件的 `sources` |
 | [`docs/deploy-runbook.md`](docs/deploy-runbook.md) | **2026-07 wrap-up。** 面向零先验上下文 AI agent 的部署手册——决策树、精确的部署命令顺序、自我验证清单、按拓扑给出的可达性提示 |
 
 ## 设计决策(摘要)

@@ -13,7 +13,10 @@
 # git pull).
 #
 # Usage:
-#   bash install/install-adapter.sh <tool>
+#   bash install/install-adapter.sh <tool> [tool options]
+#
+# Options after <tool> go to that tool's own install.sh, e.g.
+# `install-adapter.sh claude --http` (see adapters/claude/install.sh).
 #
 # <tool> must name a directory under adapters/ that has its own install.sh
 # (adapters/<tool>/install.sh) -- run with no argument or an unknown one to
@@ -25,7 +28,7 @@
 #      $BEACON_HOME/bin/adapters/_lib/ -- overwritten every run, since it's
 #      pure runtime code with no per-install state.
 #   3. Copies adapters/<tool>/hook.* (whichever of hook.sh/hook.ps1 exist
-#      for this tool) into $BEACON_HOME/bin/adapters/<tool>/ -- chmod +x for
+#      for this tool) and its *.py modules into $BEACON_HOME/bin/adapters/<tool>/ -- chmod +x for
 #      .sh files. The installed layout MIRRORS the repo's own adapters/
 #      tree, so an adapter's own relative-path assumptions (e.g.
 #      hook.sh sourcing "../_lib/beacon-adapter.sh") keep working unchanged
@@ -58,8 +61,9 @@ list_available_tools() {
 }
 
 TOOL="${1:-}"
+[ $# -gt 0 ] && shift  # anything after <tool> goes to the tool's own install.sh
 if [ -z "$TOOL" ]; then
-  echo "usage: $0 <tool>" >&2
+  echo "usage: $0 <tool> [tool options, e.g. --http for claude]" >&2
   echo >&2
   list_available_tools
   exit 1
@@ -110,7 +114,9 @@ echo "shared _lib -> $LIB_DEST"
 # --- 3. this tool's adapter files --------------------------------------------
 mkdir -p "$ADAPTER_DEST"
 copied_any_hook=0
-for f in "$TOOL_DIR"/hook.*; do
+# hook.* is the entry point per platform; *.py are the modules it (and
+# beacon-serve's ingest listener) load, e.g. adapters/claude/translate.py.
+for f in "$TOOL_DIR"/hook.* "$TOOL_DIR"/*.py; do
   [ -f "$f" ] || continue
   base="$(basename "$f")"
   case "$base" in
@@ -127,7 +133,7 @@ echo "adapters/$TOOL -> $ADAPTER_DEST"
 echo
 
 # --- 4. hand off to the tool-specific installer ------------------------------
-BEACON_HOME="$BEACON_HOME" BEACON_INSTALLED_ADAPTER_DIR="$ADAPTER_DEST" bash "$TOOL_DIR/install.sh"
+BEACON_HOME="$BEACON_HOME" BEACON_INSTALLED_ADAPTER_DIR="$ADAPTER_DEST" bash "$TOOL_DIR/install.sh" "$@"
 
 echo
 echo "== Beacon adapter install complete: $TOOL =="

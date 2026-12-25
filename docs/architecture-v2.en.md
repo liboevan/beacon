@@ -48,8 +48,10 @@ stack** runs locally and OS-agnostically:
   no longer cross-writing to the Windows filesystem (in v1, the WSL hook
   writes to `/mnt/c/Users/<user>/.beacon/sessions/`; in v2 each machine
   writes to its own local directory, removing that cross-filesystem write);
-- **`beacon-serve`**: a tiny, read-only local service that reads that
-  directory and exposes the state over HTTP.
+- **`beacon-serve`**: a tiny local service that reads that directory and
+  exposes the state over HTTP, read-only. On the same host it can also take
+  the adapter's events directly, so that no process starts per event (see
+  [`serve.en.md`](serve.en.md) "Ingest").
 
 The widget is a pure consumer, tool- and host-agnostic — it only speaks the
 protocol.
@@ -145,12 +147,17 @@ field is optional in the same way.
   boundary at that point (no IP allowlist). Overridable at install time via
   `BEACON_SERVE_HOST` if you want a given install to stay loopback-only.
   See [`serve.en.md`](serve.en.md) "Binding" for the full security note.
-- **Read-only**. `beacon-serve` itself never writes or deletes anything in the
-  sessions directory. Leftover session files are collected on the producer side by
-  `hook.sh` (see [`event-schema.en.md`](event-schema.en.md) "Internal hook
+- **Ingest, local only**. A second listener on `127.0.0.1` takes this host's
+  own Claude Code events from `type: "http"` hooks and applies them with the
+  adapter's own translation and the shared engine, in-process. It is the fast
+  path for an agent and a `beacon-serve` on one machine; the command hook stays
+  the path for a host without `beacon-serve`. Both write the same records.
+- **Read-only toward consumers**. Nothing a consumer sends writes or deletes
+  anything in the sessions directory. Leftover session files are collected on the
+  producer side by the engine (see [`event-schema.en.md`](event-schema.en.md) "Internal hook
   bookkeeping"); in local-dir mode the widget's `SessionStore.Load` also applies
   `drop_minutes`. A headless host with no widget is cleaned up too, as long as
-  `hook.sh` still runs there.
+  events still arrive there.
 - **Transport: HTTP polling first.** The widget does a `GET` against each
   source on a fixed interval. Rationale (with the numbers): payload is
   <1KB, request rate is a few req/s, latency of at most one poll interval

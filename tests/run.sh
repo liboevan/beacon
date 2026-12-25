@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
-# Beacon adapter regression test harness -- drives the REAL bash hook
-# (adapters/claude/hook.sh) with synthetic Claude Code hook payloads and
-# asserts the resulting sid-file JSON. This is the regression test for the
+# Beacon adapter regression test harness -- drives the REAL producer with
+# synthetic Claude Code hook payloads and asserts the resulting sid-file JSON.
+# The same cases run twice, once per way an event can arrive:
+#
+#   command  piped to adapters/claude/hook.sh, as a Claude Code command hook
+#   http     POSTed to beacon-serve's ingest listener, as a Claude Code HTTP hook
+#   relay    piped to hook.sh with BEACON_INGEST_URL set: it hands the event to
+#            the ingest listener, and applies it itself when that fails
+#
+# All must give the same records: they share one translation and one engine.
+# BEACON_TEST_MODE=command|http|relay runs one of them only.
+#
+# This is the regression test for the
 # adapter's own state machine (working/waiting/bg_done + reason + the
 # who/cwd identity-authority rule + SessionEnd cleanup) -- the kind of test
 # that would have caught the identity-clobber bug fixed earlier this session
@@ -19,6 +29,18 @@
 #
 # Run: bash tests/run.sh
 set -uo pipefail
+
+if [ -z "${BEACON_TEST_MODE:-}" ]; then
+  rc=0
+  for mode in command http relay; do
+    echo "############################## mode: $mode ##############################"
+    BEACON_TEST_MODE="$mode" bash "${BASH_SOURCE[0]}" || rc=1
+    echo ""
+  done
+  [ "$rc" = 0 ] && echo "ALL MODES PASS" || echo "A MODE FAILED"
+  exit "$rc"
+fi
+MODE="$BEACON_TEST_MODE"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOOK_SH="$REPO_ROOT/adapters/claude/hook.sh"
@@ -38,7 +60,9 @@ fi
 #     real ${TMPDIR:-/tmp}/claude-beacon) -------------------------------------
 SANDBOX_SESSIONS_DIR="$(mktemp -d)"
 SANDBOX_TMPDIR="$(mktemp -d)"
+SERVE_PID=""
 cleanup() {
+  [ -n "$SERVE_PID" ] && kill "$SERVE_PID" 2>/dev/null
   rm -rf "$SANDBOX_SESSIONS_DIR" "$SANDBOX_TMPDIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -53,11 +77,42 @@ PASS=0
 FAIL=0
 FAILED_CASES=()
 
-# send <json-payload> -- pipes the payload to hook.sh's stdin, exactly like
-# Claude Code itself would invoke it. hook.sh's own never-raise contract
-# means this always exits 0 regardless of what happened internally.
+# A throwaway Claude Code session registry (case 17, and the http mode's
+# lookup of a session's process), so the real ~/.claude is never read.
+REG="$SANDBOX_TMPDIR/cfg"; mkdir -p "$REG/sessions"
+
+if [ "$MODE" != command ]; then
+  read -r READ_PORT INGEST_PORT < <("$PY_BIN" -c "
+import socket
+s=[socket.socket() for _ in range(2)]
+[x.bind(('127.0.0.1',0)) for x in s]
+print(*[x.getsockname()[1] for x in s])")
+  INGEST_URL="http://127.0.0.1:$INGEST_PORT/event/claude"
+  CLAUDE_CONFIG_DIR="$REG" "$PY_BIN" "$REPO_ROOT/serve/beacon_serve.py" --sessions-dir "$SANDBOX_SESSIONS_DIR" \
+    --port "$READ_PORT" --ingest-port "$INGEST_PORT" --token test-token 2>"$SANDBOX_TMPDIR/serve.log" &
+  SERVE_PID=$!
+  for _ in $(seq 50); do
+    grep -q "ingest on" "$SANDBOX_TMPDIR/serve.log" 2>/dev/null && break
+    sleep 0.1
+  done
+  if ! grep -q "ingest on" "$SANDBOX_TMPDIR/serve.log" 2>/dev/null; then
+    echo "FATAL: beacon-serve's ingest listener did not start:" >&2
+    cat "$SANDBOX_TMPDIR/serve.log" >&2
+    exit 2
+  fi
+fi
+
+# send <json-payload> -- delivers one payload the way Claude Code would:
+# on hook.sh's stdin (command), or as the body of a POST (http). Neither ever
+# reports a failure, whatever happened internally (never-raise contract).
 send() {
-  printf '%s' "$1" | bash "$HOOK_SH" >/dev/null 2>>"$SANDBOX_TMPDIR/hook-stderr.log"
+  if [ "$MODE" = http ]; then
+    printf '%s' "$1" | curl -s -o /dev/null --max-time 20 -H 'Content-Type: application/json' --data-binary @- "$INGEST_URL"
+  elif [ "$MODE" = relay ]; then
+    printf '%s' "$1" | BEACON_INGEST_URL="$INGEST_URL" sh "$HOOK_SH" >/dev/null 2>>"$SANDBOX_TMPDIR/hook-stderr.log"
+  else
+    printf '%s' "$1" | bash "$HOOK_SH" >/dev/null 2>>"$SANDBOX_TMPDIR/hook-stderr.log"
+  fi
 }
 
 sid_file() {
@@ -293,7 +348,6 @@ run_case "17. names and injected prompts"
 send '{"hook_event_name":"UserPromptSubmit","session_id":"c8","prompt":"real task"}'
 send '{"hook_event_name":"UserPromptSubmit","session_id":"c8","prompt":"<agent-message from=\"a1\">x</agent-message>"}'
 check "17a. an agent's message is not the task" c8 task="real task"
-REG="$SANDBOX_TMPDIR/cfg"; mkdir -p "$REG/sessions"
 served_name() { CLAUDE_CONFIG_DIR="$REG" "$PY_BIN" -c "import sys;sys.path.insert(0,'$REPO_ROOT/serve');sys.dont_write_bytecode=True;import beacon_serve as b;print(b.current_name({'sid':'live','source':'claude','host':'$H','pid':$$}))"; }
 name_is() { local got; got="$(served_name)"; [ "$got" = "$2" ] && pass_case "$1" || fail_case "$1" "got '$got'"; }
 echo '{"sessionId":"live","name":"renamed","nameSource":"user"}' >"$REG/sessions/$$.json"
@@ -303,9 +357,68 @@ name_is "17c. a placeholder name is not used" ""
 echo '{"sessionId":"other","name":"x","nameSource":"user"}' >"$REG/sessions/$$.json"
 name_is "17d. another session's name is not used" ""
 
+run_case "18. the engine's script interface (adapters written in bash)"
+(
+  source "$REPO_ROOT/adapters/_lib/beacon-adapter.sh"
+  beacon_lib_process_event '{"op":"turn_start","sid":"d1","cwd":"/tmp/p","label":"tool","raw_task":"from bash"}' \
+    "$SANDBOX_TMPDIR/claude-beacon" "$SANDBOX_SESSIONS_DIR" "" "$H" "other-tool" >/dev/null
+)
+check "18. envelope in, record out" d1 state=working who="tool #d1" task="from bash" source=other-tool
+
+run_case "19. a session id is a file name, nothing else"
+send '{"hook_event_name":"UserPromptSubmit","session_id":"../escaped","prompt":"x"}'
+check_absent "19a. no file outside the sessions directory" "$SANDBOX_SESSIONS_DIR/../escaped.json"
+send '{"hook_event_name":"UserPromptSubmit","session_id":".hidden","prompt":"x"}'
+check_absent "19b. no hidden file" "$(sid_file .hidden)"
+
+if [ "$MODE" != command ]; then
+  run_case "20. ingest: the session's process comes from the registry"
+  echo "{\"sessionId\":\"e1\",\"name\":\"from registry\",\"nameSource\":\"user\"}" >"$REG/sessions/$$.json"
+  send '{"hook_event_name":"UserPromptSubmit","session_id":"e1","prompt":"x","session_title":"from payload"}'
+  check "20a. pid, start time and name" e1 pid="$$" pid_start="$S1" name="from registry"
+  send '{"hook_event_name":"UserPromptSubmit","session_id":"e2","prompt":"x"}'
+  got="$("$PY_BIN" -c "import json,sys;print('pid' in json.load(open(sys.argv[1])))" "$(sid_file e2)")"
+  [ "$got" = False ] && pass_case "20b. an unregistered session has no pid" || fail_case "20b. an unregistered session has no pid" "$got"
+fi
+
+if [ "$MODE" = relay ]; then
+  run_case "22. relay: with the service unreachable the hook applies the event itself"
+  DEAD="http://127.0.0.1:1/event/claude"
+  t0=$EPOCHREALTIME
+  printf '%s' '{"hook_event_name":"UserPromptSubmit","session_id":"f1","cwd":"/tmp/p","prompt":"fallback"}' | BEACON_INGEST_URL="$DEAD" sh "$HOOK_SH"
+  ms="$("$PY_BIN" -c "print(int(($EPOCHREALTIME-$t0)*1000))")"
+  check "22a. the record is written" f1 state=working task=fallback
+  [ "$ms" -lt 1000 ] && pass_case "22b. without waiting (${ms} ms)" || fail_case "22b. without waiting" "${ms} ms"
+  printf '%s' '{"hook_event_name":"Stop","session_id":"f1","last_assistant_message":"ok"}' | BEACON_INGEST_URL="$INGEST_URL" sh "$HOOK_SH"
+  check "22c. the service picks the same session up again" f1 state=waiting reason=phase_done
+fi
+
+if [ "$MODE" = http ]; then
+  run_case "21. http: only this machine's own JSON events are taken"
+  code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
+  body='{"hook_event_name":"UserPromptSubmit","session_id":"evil","prompt":"x"}'
+  c="$(code -H 'Content-Type: text/plain' --data-binary "$body" "$INGEST_URL")"
+  [ "$c" = 415 ] && pass_case "21a. a form-style post is refused" || fail_case "21a. a form-style post is refused" "$c"
+  c="$(code -H 'Host: evil.example' -H 'Content-Type: application/json' --data-binary "$body" "$INGEST_URL")"
+  [ "$c" = 403 ] && pass_case "21b. another Host name is refused" || fail_case "21b. another Host name is refused" "$c"
+  c="$(code -X OPTIONS "$INGEST_URL")"
+  [ "$c" = 501 ] && pass_case "21c. a browser's preflight gets no permission" || fail_case "21c. a browser's preflight gets no permission" "$c"
+  check_absent "21d. none of them wrote a record" "$(sid_file evil)"
+  c="$(code -H 'Authorization: Bearer test-token' -H 'Content-Type: application/json' --data-binary "$body" "http://127.0.0.1:$READ_PORT/event/claude")"
+  [ "$c" = 501 ] && pass_case "21e. the read listener takes no events" || fail_case "21e. the read listener takes no events" "$c"
+  c="$(code -H 'Authorization: Bearer test-token' "http://127.0.0.1:$READ_PORT/sessions")"
+  [ "$c" = 200 ] && pass_case "21f. the read listener still serves" || fail_case "21f. the read listener still serves" "$c"
+  c="$(code "http://127.0.0.1:$INGEST_PORT/sessions")"
+  [ "$c" = 501 ] && pass_case "21g. the ingest listener serves nothing" || fail_case "21g. the ingest listener serves nothing" "$c"
+  send '{not json'
+  send '{"hook_event_name":"UserPromptSubmit","session_id":"e3","prompt":"x"}'
+  check "21h. a broken payload does not stop the listener" e3 state=working
+fi
+
 # ============================================================================
 # summary
 # ============================================================================
+echo "mode: $MODE"
 echo ""
 echo "============================================================"
 echo "RESULTS: $PASS passed, $FAIL failed"

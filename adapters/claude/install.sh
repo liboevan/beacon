@@ -40,20 +40,43 @@
 #      adapters/README (if any) / the v2 wrap-up notes for why this was
 #      widened rather than left as a silent gap.
 #
+# --relay (with either mode) keeps the command binding and adds
+# BEACON_INGEST_URL to it: hook.sh hands each event to beacon-serve's ingest
+# listener with curl and applies it locally when that fails. Faster than the
+# plain command hook, with no dependence on the service being up.
+#
+# --http (with either mode) binds the 8 events as Claude Code HTTP hooks
+# instead of commands: each event is POSTed to beacon-serve's ingest listener
+# on this machine (http://127.0.0.1:$BEACON_SERVE_INGEST_PORT/event/claude,
+# default port 7692) and no process is started per event. The same rules
+# apply either way (docs/serve.md "Ingest"). It needs beacon-serve running on
+# this host: while that is down, Claude Code waits out the hook's timeout on
+# every event (2 seconds here) and the lamps do not update. Re-run without
+# --http to go back to the command hook; each run replaces the other kind.
+#
 # THIS SCRIPT IS PROVIDED BUT IS NOT RUN AS PART OF BUILDING BEACON.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEV_MODE=0
+HTTP_MODE=0
+RELAY_MODE=0
 for arg in "$@"; do
   case "$arg" in
     --dev) DEV_MODE=1 ;;
+    --http) HTTP_MODE=1 ;;
+    --relay) RELAY_MODE=1 ;;
     *)
-      echo "unknown argument: $arg (only --dev is supported)" >&2
+      echo "unknown argument: $arg (--dev, --relay and --http are supported)" >&2
       exit 1
       ;;
   esac
 done
+INGEST_URL="http://127.0.0.1:${BEACON_SERVE_INGEST_PORT:-7692}/event/claude"
+if [ "$HTTP_MODE" = 1 ] && [ "$RELAY_MODE" = 1 ]; then
+  echo "--http and --relay are two different bindings; pick one" >&2
+  exit 1
+fi
 
 CLAUDE_SETTINGS_FILE="${CLAUDE_SETTINGS_FILE:-$HOME/.claude/settings.json}"
 PY_BIN="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
@@ -96,6 +119,16 @@ else
   echo "installed hook.sh:        $BEACON_SH"
 fi
 
+if [ "$HTTP_MODE" = 1 ]; then
+  echo "binding:              HTTP hook -> $INGEST_URL (needs beacon-serve on this host)"
+elif [ "$RELAY_MODE" = 1 ]; then
+  BEACON_CMD="BEACON_INGEST_URL=\"$INGEST_URL\" $BEACON_CMD"
+  INGEST_URL=""
+  echo "binding:              command hook, relayed to beacon-serve when it is up"
+else
+  INGEST_URL=""
+  echo "binding:              command hook"
+fi
 echo "CLAUDE_SETTINGS_FILE: $CLAUDE_SETTINGS_FILE"
 echo
 
@@ -111,21 +144,31 @@ else
   echo "created new settings.json at $CLAUDE_SETTINGS_FILE"
 fi
 
-BEACON_CMD="$BEACON_CMD" CLAUDE_SETTINGS_FILE="$CLAUDE_SETTINGS_FILE" "$PY_BIN" - <<'PY'
+BEACON_CMD="$BEACON_CMD" BEACON_INGEST_URL="$INGEST_URL" CLAUDE_SETTINGS_FILE="$CLAUDE_SETTINGS_FILE" "$PY_BIN" - <<'PY'
 import json, os
 
 path = os.environ["CLAUDE_SETTINGS_FILE"]
-beacon_cmd = os.environ["BEACON_CMD"]
+ingest_url = os.environ.get("BEACON_INGEST_URL") or ""
+if ingest_url:
+    # timeout: Claude Code waits this long on every event while beacon-serve
+    # is down; an event is applied in about a millisecond when it is up.
+    wanted = {"type": "http", "url": ingest_url, "timeout": 2}
+else:
+    wanted = {"type": "command", "command": os.environ["BEACON_CMD"]}
 
 
-def is_beacon_cmd(cmd):
-    # Matches ANY Beacon claude-adapter binding -- the pre-v2 repo path
-    # (hook/beacon-hook.sh), the new repo path (adapters/claude/hook.sh), or
-    # a previous install's path -- by substring, so a stale binding gets
-    # REPLACED by the current one instead of coexisting alongside it.
-    if not isinstance(cmd, str):
+def is_beacon(h):
+    # Matches ANY Beacon claude-adapter binding, so a stale one gets REPLACED
+    # by the current one instead of coexisting alongside it: a command hook by
+    # path -- the pre-v2 repo path (hook/beacon-hook.sh), the repo path
+    # (adapters/claude/hook.sh) or a previous install's -- and an HTTP hook by
+    # its ingest URL.
+    if not isinstance(h, dict):
         return False
-    return "/beacon-hook.sh" in cmd or "/adapters/claude/hook.sh" in cmd
+    cmd, url = h.get("command"), h.get("url")
+    if isinstance(cmd, str) and ("/beacon-hook.sh" in cmd or "/adapters/claude/hook.sh" in cmd):
+        return True
+    return h.get("type") == "http" and isinstance(url, str) and url.endswith("/event/claude")
 
 
 with open(path) as f:
@@ -137,8 +180,7 @@ cfg.setdefault("hooks", {})
 def has_other(groups):
     for g in groups:
         for h in g.get("hooks", []):
-            cmd = h.get("command", "")
-            if cmd and not is_beacon_cmd(cmd):
+            if h.get("command", "") and not is_beacon(h):
                 return True
     return False
 
@@ -158,9 +200,9 @@ for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "Suba
         hook_list = g.get("hooks", [])
         kept = []
         for h in hook_list:
-            if is_beacon_cmd(h.get("command", "")):
+            if is_beacon(h):
                 found_beacon = True
-                if h.get("command") == beacon_cmd:
+                if h == wanted:
                     kept.append(h)  # already correct -- keep
                 # else: stale binding -- drop (replaced below)
             else:
@@ -173,15 +215,13 @@ for event in ("UserPromptSubmit", "Notification", "Stop", "SubagentStart", "Suba
             new_groups.append(g)
     groups = new_groups
 
-    already_correct = any(
-        h.get("command") == beacon_cmd for g in groups for h in g.get("hooks", [])
-    )
+    already_correct = any(h == wanted for g in groups for h in g.get("hooks", []))
     if already_correct:
         print(f"{event}: Beacon already bound, skipping (idempotent)")
     else:
-        groups.append({"hooks": [{"type": "command", "command": beacon_cmd}]})
+        groups.append({"hooks": [dict(wanted)]})
         if found_beacon:
-            print(f"{event}: migrated Beacon binding to current path")
+            print(f"{event}: replaced the earlier Beacon binding")
         else:
             print(f"{event}: Beacon binding appended")
 

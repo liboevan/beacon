@@ -41,8 +41,9 @@
   写入**本机本地**目录——不再跨文件系统写到 Windows 盘符下(v1 里 WSL 的
   hook 会写到 `/mnt/c/Users/<user>/.beacon/sessions/`;v2 里每台机器写自己
   本地的目录,不再有这一次跨文件系统的写入)。
-- **`beacon-serve`**:一个很小的只读本地服务,读取这个目录,把状态通过
-  HTTP 暴露出来。
+- **`beacon-serve`**:一个很小的本地服务,读取这个目录,把状态通过
+  HTTP 只读地暴露出来。在同一台主机上,它还可以直接接收 adapter 的事件,这样每个事件
+  不用启动进程(见 [`serve.md`](serve.md)"Ingest")。
 
 挂件是一个纯粹的消费者,与具体工具、具体主机都无关——它只认这一份协议。
 
@@ -127,10 +128,14 @@ adapters/
   是唯一的访问控制边界(没有 IP 白名单)。如果想让某一次安装继续保持仅回
   环,可以在安装时通过 `BEACON_SERVE_HOST` 覆盖。完整的安全提示见
   [`serve.md`](serve.md)"绑定"一节。
-- **只读**。`beacon-serve` 自己不做任何写入/删除。残留的会话文件由生产者一侧的
-  `hook.sh` 回收(见 [`event-schema.md`](event-schema.md)"hook 内部记录"),本地目录模式下
+- **Ingest,只限本机**。`127.0.0.1` 上的第二个 listener 接收本机 Claude Code 用
+  `type: "http"` hook 发来的事件,在进程内用 adapter 自己的翻译和共享 engine 处理。
+  agent 和 `beacon-serve` 在同一台机器上时,这是快路径;没有 `beacon-serve` 的主机
+  仍然走 command hook。两条路径写出的记录相同。
+- **对消费者只读**。消费者发来的任何请求都不会写入/删除 sessions 目录里的东西。
+  残留的会话文件由生产者一侧的 engine 回收(见 [`event-schema.md`](event-schema.md)"hook 内部记录"),本地目录模式下
   挂件的 `SessionStore.Load` 也会按 `drop_minutes` 清理。没有挂件的无头主机,
-  只要 `hook.sh` 还在运行,也会被清理。
+  只要还有事件到达,也会被清理。
 - **传输方式:先做 HTTP 轮询。** 挂件按固定间隔对每个 source 发 `GET`。
   理由(附数量级):单次载荷 <1KB,请求频率是每秒几次量级,延迟至多一个
   轮询间隔——对一盏氛围灯来说完全够用;而且是无状态的,天然自愈(挂件或

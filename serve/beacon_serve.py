@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""beacon-serve -- a small, read-only HTTP server that exposes a Beacon
-producer's local sessions directory to consumers (the widget's HTTP
-`sources`).
+"""beacon-serve -- a small HTTP server that exposes a Beacon producer's local
+sessions directory to consumers (the widget's HTTP `sources`), read-only, and
+optionally takes this host's own hook events on a second, loopback-only
+listener (see "Ingest" below).
 
 Part of Beacon v2 Phase 1 -- see docs/architecture-v2.md and docs/serve.md.
 Python 3 stdlib only: no dependencies, so it runs unmodified on WSL, native
@@ -20,10 +21,17 @@ Contract
   "Authorization: Bearer <token>"; anything else (missing, wrong scheme,
   wrong token) gets 401. Compared with hmac.compare_digest to avoid a
   timing side-channel.
-- Read-only: this process never writes or deletes anything in
-  --sessions-dir. Cleanup of stale/expired session files is the PRODUCER's
-  job (hook.sh's garbage collection; in local-dir mode the widget's
-  drop_minutes) -- beacon-serve only ever reads.
+- Read-only: nothing a consumer sends can write or delete anything in
+  --sessions-dir; this listener only ever reads. Cleanup of stale/expired
+  session files is the PRODUCER's job (the engine's garbage collection; in
+  local-dir mode the widget's drop_minutes).
+- Ingest (docs/serve.md "Ingest"): a second listener, bound to 127.0.0.1
+  only, takes POST /event/claude -- the JSON a Claude Code hook receives, sent
+  by a `type: "http"` hook. It runs the same translate + engine code as the
+  command hook (adapters/claude/hook.py), in this process, so no process is
+  started per event. It is the only writer in this service, it is never
+  reachable from another machine, and it is off when --ingest-port is 0 or
+  the adapters directory is not found.
 - Never crashes on a bad/half-written file: each *.json file is parsed
   independently and a parse failure just skips that one file for this
   request (mirrors SessionStore.cs's per-file try/catch tolerance for the
@@ -63,16 +71,22 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import importlib.util
 import json
 import os
 import secrets
 import socket
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7691
+DEFAULT_INGEST_PORT = 7692
+INGEST_HOST = "127.0.0.1"  # never configurable: the ingest listener is local-only
+INGEST_MAX_BODY = 64 * 1024 * 1024  # a PostToolUse payload carries the tool's whole output
 DEFAULT_SESSIONS_DIR = os.path.join(os.path.expanduser("~"), ".beacon", "sessions")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".beacon", "token")
 
@@ -86,11 +100,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="beacon-serve",
         description=(
-            "Read-only HTTP server: exposes a Beacon producer's local "
-            "sessions directory (per-session JSON files written by "
-            "adapters/claude/hook.sh or adapters/claude/hook.ps1) as GET "
-            "/sessions, bearer-token authenticated. Never writes or deletes "
-            "anything."
+            "Exposes a Beacon producer's local sessions directory "
+            "(per-session JSON files) as GET /sessions, read-only and "
+            "bearer-token authenticated. A second, loopback-only listener "
+            "takes this host's own Claude Code hook events (POST "
+            "/event/claude) and writes those files."
         ),
     )
     parser.add_argument(
@@ -137,6 +151,29 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "$BEACON_SERVE_REAP=off) -- serves every record as-is, including a "
         "`working` record whose owning process has died/been suspended. "
         "When omitted, the reaper follows $BEACON_SERVE_REAP (default on).",
+    )
+    parser.add_argument(
+        "--ingest-port",
+        type=int,
+        default=int(_env("BEACON_SERVE_INGEST_PORT", str(DEFAULT_INGEST_PORT))),
+        help=f"port of the ingest listener, always on {INGEST_HOST} (default: "
+        f"{DEFAULT_INGEST_PORT}, or $BEACON_SERVE_INGEST_PORT). 0 turns it off.",
+    )
+    parser.add_argument(
+        "--adapters-dir",
+        default=_env("BEACON_SERVE_ADAPTERS_DIR"),
+        help="the adapters/ directory holding _lib/ and claude/ (or "
+        "$BEACON_SERVE_ADAPTERS_DIR). Default: adapters/ beside this file "
+        "(an install) or one level up (the repo). The ingest listener is off "
+        "when it is not found.",
+    )
+    parser.add_argument(
+        "--state-dir",
+        default=_env("BEACON_SERVE_STATE_DIR"),
+        help="the producers' private bookkeeping directory (or "
+        "$BEACON_SERVE_STATE_DIR). Default: ${TMPDIR:-/tmp}/claude-beacon, "
+        "the one the command hook uses, so a session can move between the "
+        "two paths.",
     )
     return parser.parse_args(argv)
 
@@ -337,6 +374,171 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("beacon-serve: %s - %s\n" % (self.address_string(), fmt % args))
 
 
+# ---------------------------------------------------------------------------
+# Ingest: this host's own hook events, applied in-process.
+# ---------------------------------------------------------------------------
+def _load_module(name: str, path: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Ingest:
+    """Loads the producer code (the shared engine, the host helpers and the
+    Claude translation) from an adapters/ directory and applies events with
+    it. The rules live there, not here: this class only carries them."""
+
+    TOAST_LEVEL_TTL = 30.0  # seconds; the level lives in a file on the Windows side
+
+    def __init__(self, adapters_dir: str, sessions_dir: str, state_dir: str | None):
+        lib = os.path.join(adapters_dir, "_lib")
+        self.engine = _load_module("beacon_adapter_engine", os.path.join(lib, "beacon_adapter_engine.py"))
+        self.host = _load_module("beacon_host", os.path.join(lib, "beacon_host.py"))
+        self.claude = _load_module("beacon_claude_translate", os.path.join(adapters_dir, "claude", "translate.py"))
+        self.facts = self.claude.RegistryFacts()
+        self.sessions_dir = sessions_dir
+        self.state_dir = state_dir or self.host.state_dir()
+        self.hostname = socket.gethostname() or "unknown"
+        self._toast_level = ("red", -1e9)
+        os.makedirs(self.sessions_dir, exist_ok=True)
+        os.makedirs(self.state_dir, exist_ok=True)
+
+    def toast_level(self) -> str:
+        level, at = self._toast_level
+        now = time.monotonic()
+        if now - at > self.TOAST_LEVEL_TTL:
+            override = os.environ.get("BEACON_TOAST")
+            level = self.engine.resolve_toast_level(
+                "" if override else self.host.config_path(self.state_dir), override)
+            self._toast_level = (level, now)
+        return level
+
+    def claude_event(self, raw: bytes) -> None:
+        """One Claude Code hook payload. Never raises."""
+        try:
+            text = raw.decode("utf-8", "replace")
+            self.host.debug_log(self.state_dir, text)
+            envelope = self.claude.translate(json.loads(text.strip() or "{}"), self.facts)
+            if not envelope:
+                return
+            ctx = self.engine.Context(
+                sessions_dir=self.sessions_dir,
+                state_dir=self.state_dir,
+                host=self.hostname,
+                source="claude",
+                toast_level=self.toast_level,
+            )
+            toast = self.engine.process_event(envelope, ctx)
+            if toast:
+                # Off the request thread: the tool waits for this response.
+                threading.Thread(
+                    target=self.host.fire_toast, args=(toast[0], toast[1], self.state_dir), daemon=True
+                ).start()
+        except Exception as exc:
+            sys.stderr.write(f"beacon-serve: ingest failed: {exc}\n")
+
+
+def find_adapters_dir(explicit: str | None) -> str | None:
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [explicit] if explicit else [os.path.join(here, "adapters"), os.path.join(here, "..", "adapters")]
+    for path in candidates:
+        if path and os.path.isfile(os.path.join(path, "_lib", "beacon_adapter_engine.py")) and os.path.isfile(
+            os.path.join(path, "claude", "translate.py")
+        ):
+            return os.path.abspath(path)
+    return None
+
+
+class IngestHandler(BaseHTTPRequestHandler):
+    """POST /event/claude on the loopback listener.
+
+    Loopback is not private by itself: a web page open in a browser on this
+    machine can make that browser send requests here. Three checks keep such a
+    page out. The Host header must name this listener (a rebound DNS name does
+    not). The Content-Type must be application/json, which a page cannot send
+    cross-origin without a preflight; the preflight (OPTIONS) is not answered.
+    And the session id must be a plain file name (checked by the translation).
+    What remains is any local process, which could write the same files itself.
+
+    A well-formed event always gets an empty 200, whatever happens while it is
+    applied: a hook must never surface an error to the tool."""
+
+    ingest: Ingest = None  # set by main()
+    server_version = "beacon-serve/1"
+    protocol_version = "HTTP/1.1"  # lets the tool keep its connection open
+    timeout = 60  # an idle kept-alive connection gives its thread back
+
+    def _reply(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        if status != 200:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802
+        try:
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip().lower()
+            if host not in ("127.0.0.1", "localhost"):
+                return self._reply(403)
+            if self.path != "/event/claude":
+                return self._reply(404)
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                return self._reply(415)
+            try:
+                length = int(self.headers.get("Content-Length") or "")
+            except ValueError:
+                return self._reply(411)
+            if length < 0 or length > INGEST_MAX_BODY:
+                return self._reply(413)
+            raw = self.rfile.read(length)
+            if len(raw) == length:
+                self.ingest.claude_event(raw)
+            self._reply(200)
+        except Exception as exc:
+            self.close_connection = True
+            self.log_error("beacon-serve: unhandled error in ingest: %s", exc)
+
+    def log_request(self, code="-", size="-") -> None:  # noqa: A003
+        try:
+            num = int(getattr(code, "value", code))
+        except Exception:
+            num = 0
+        if 200 <= num < 300:
+            return
+        self.log_message('"%s" %s %s', self.requestline, str(code), str(size))
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        sys.stderr.write("beacon-serve: ingest %s - %s\n" % (self.address_string(), fmt % args))
+
+
+def start_ingest(args: argparse.Namespace, sessions_dir: str) -> ThreadingHTTPServer | None:
+    """Starts the ingest listener on its own thread. None when it is off or
+    cannot start; the read side runs either way."""
+    if not args.ingest_port:
+        return None
+    adapters_dir = find_adapters_dir(args.adapters_dir)
+    if not adapters_dir:
+        print("beacon-serve: no adapters directory found -- ingest listener off", file=sys.stderr)
+        return None
+    try:
+        os.umask(0o077)  # records and logs carry prompt text
+        IngestHandler.ingest = Ingest(adapters_dir, sessions_dir, args.state_dir)
+        httpd = ThreadingHTTPServer((INGEST_HOST, args.ingest_port), IngestHandler)
+    except Exception as exc:
+        print(f"beacon-serve: ingest listener off ({INGEST_HOST}:{args.ingest_port}): {exc}", file=sys.stderr)
+        return None
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    print(
+        f"beacon-serve: ingest on http://{INGEST_HOST}:{args.ingest_port}/event/claude "
+        f"(adapters={adapters_dir}, state_dir={IngestHandler.ingest.state_dir})",
+        file=sys.stderr,
+    )
+    return httpd
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
@@ -379,12 +581,16 @@ def main(argv: list[str] | None = None) -> int:
         f"(host={hostname}, sessions_dir={Handler.sessions_dir})",
         file=sys.stderr,
     )
+    ingest_httpd = start_ingest(args, Handler.sessions_dir)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
+        if ingest_httpd is not None:
+            ingest_httpd.shutdown()
+            ingest_httpd.server_close()
     return 0
 
 

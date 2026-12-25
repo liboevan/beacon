@@ -18,7 +18,8 @@
 
 ## 是什么
 
-一个只读的、纯 Python 3 标准库(零依赖)的小型 HTTP 服务:读取某台 Beacon
+一个纯 Python 3 标准库(零依赖)的小型 HTTP 服务。它还可以在第二个只限本机的
+listener 上接收本机自己的 hook 事件(见"Ingest")。对消费者它是只读的:读取某台 Beacon
 生产者主机上的本地 sessions 目录(hook 写入的每会话 JSON 文件——见
 [`event-schema.md`](event-schema.md)),把当前全部记录通过一个端点暴露出来。
 在 WSL、原生 Linux、无头 NUC 上都能跑,不需要装任何包。
@@ -70,9 +71,46 @@ VPN、LAN),完全不属于 `beacon-serve` 及其安装脚本的范围。
 
 ## 只读
 
-这个进程**从不**往 sessions 目录写入或删除任何东西。清理由别处负责:`hook.sh` 的
-垃圾回收(见 [`event-schema.md`](event-schema.md)"hook 内部记录"),以及本地目录模式下
-挂件的 `SessionStore.Load(..., deleteExpired: true)`。
+消费者发来的任何请求都不能在 sessions 目录里写入或删除东西:上面这个 listener 只读。
+清理由别处负责:engine 的垃圾回收(见 [`event-schema.md`](event-schema.md)"hook 内部记录"),
+以及本地目录模式下挂件的 `SessionStore.Load(..., deleteExpired: true)`。
+
+这个服务里唯一的写入方是下面的 ingest listener。它是另一个 listener,只有本机能连到。
+
+## Ingest
+
+第二个 listener 接收本机 Claude Code 自己的事件,这样每个事件不用再启动进程:
+
+```
+POST http://127.0.0.1:7692/event/claude      body:hook 的 JSON 输入
+```
+
+Claude Code 用 `type: "http"` 的 hook 发送
+(`install/install-adapter.sh claude --http` 写入 8 个绑定)。服务用 command hook
+跑的同一份代码处理事件:`adapters/claude/translate.py` 和
+`adapters/_lib/beacon_adapter_engine.py`,从它旁边的 `adapters/` 目录加载,写出同样的
+sid 文件。两条路径连内部记录目录也是同一个,所以一个会话可以从一条换到另一条。
+
+| | command hook(`hook.sh`) | HTTP hook(ingest) |
+|---|---|---|
+| 每个事件 | 一个 `sh` 加一个 `python3` 进程 | 向常驻进程发一次请求 |
+| 实测(机器空闲时) | 约 18 ms | 不到 1 ms |
+| 需要本机有 `beacon-serve` | 不需要 | 需要 |
+| `beacon-serve` 不在线时 | 不受影响 | 灯不更新,而且 Claude Code 在每个事件上等满 hook 的 timeout(安装值 2 秒) |
+| 会话的 pid、名字、pane | 来自 hook 自己的进程祖先和环境变量 | 来自 Claude Code 的 session registry(`~/.claude/sessions/<pid>.json`)和 `/proc/<pid>/environ` |
+
+- **只限本机。** listener 绑定 `127.0.0.1`,这个地址不可配置。`--ingest-port 0`
+  (或 `BEACON_SERVE_INGEST_PORT=0`)关闭它;找不到 `adapters/` 目录时也是关闭的。
+- **没有 token。** 本用户的任何进程本来就能直接写 sid 文件。本机浏览器里打开的网页
+  由三项检查挡住:`Host` 头必须是 `127.0.0.1` 或 `localhost`;`Content-Type` 必须是
+  `application/json`(网页跨域发这个类型必须先 preflight,而 `OPTIONS` 不被应答);
+  session id 必须是一个普通文件名。
+- **真实事件永远不报错。** 格式正确的请求总是得到空的 `200`,不论处理中发生什么;
+  失败写进服务的日志。
+- **registry 是 Claude Code 自己的格式。** 在里面找不到会话时,记录没有 `pid`、
+  `name` 和跳转目标;灯照常工作。
+- **toast** 由服务发出(它启动 `powershell.exe`),在单独的线程里。toast 级别最多每
+  30 秒从挂件配置重读一次。
 
 ## pid 存活性回收器(pid-liveness reaper)
 
@@ -133,7 +171,7 @@ python3 serve/beacon_serve.py --sessions-dir ~/.beacon/sessions --host 127.0.0.1
 # 或者用薄封装脚本(等价,额外做了 python3 解释器解析)
 ./serve/run-beacon-serve.sh --sessions-dir ~/.beacon/sessions --token <token>
 
-# 查看全部选项
+# 查看全部选项(包括 --ingest-port、--adapters-dir、--state-dir)
 python3 serve/beacon_serve.py --help
 ```
 

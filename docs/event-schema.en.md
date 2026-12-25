@@ -88,6 +88,12 @@ Code hook events:
 
 The table describes `hook.sh`. For `hook.ps1`, see "Hook variant parity" below.
 
+On WSL / Linux an event reaches these rules in one of two ways, with the same
+result: as a command hook (`hook.sh` starts `hook.py`, one process per event),
+or as a `type: "http"` hook posted to `beacon-serve`'s local ingest listener
+(no process per event; see [`serve.en.md`](serve.en.md) "Ingest"). Both run
+`adapters/claude/translate.py` and the shared engine.
+
 `session_id` is always the **main** session's id, even on `SubagentStart`/
 `SubagentStop` — that's how the hook keys its internal per-session
 bookkeeping (see [`lamp-semantics.en.md`](lamp-semantics.en.md)'s state
