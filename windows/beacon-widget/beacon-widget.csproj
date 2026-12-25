@@ -21,6 +21,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>beacon-widget</AssemblyName>
     <RootNamespace>Beacon</RootNamespace>
+    <!-- Shown at the bottom of the settings menu and in the exe's file properties. -->
+    <Version>2.1.0-rc1</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!--
       App icon (taskbar/Alt-Tab/exe icon). Baked into the published exe via
       this MSBuild property — the WPF window itself also sets its Icon

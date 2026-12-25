@@ -776,7 +776,11 @@ public sealed class MainWindow : Window
         menu.Items.Add(reloadConfigItem);
         menu.Items.Add(new Separator());
         menu.Items.Add(quitItem);
+        menu.Items.Add(new MenuItem { Header = $"Beacon {AppVersion}", IsEnabled = false });
     }
+
+    private static string AppVersion => System.Reflection.CustomAttributeExtensions
+        .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(MainWindow).Assembly)?.InformationalVersion ?? "";
 
     private void SetLanguage(string language)
     {

@@ -25,7 +25,7 @@
 #      $BEACON_HOME/bin/adapters/_lib/ -- overwritten every run, since it's
 #      pure runtime code with no per-install state.
 #   3. Copies adapters/<tool>/hook.* (whichever of hook.sh/hook.ps1 exist
-#      for this tool) into $BEACON_HOME/bin/adapters/<tool>/ -- chmod +x for
+#      for this tool) and its *.py modules into $BEACON_HOME/bin/adapters/<tool>/ -- chmod +x for
 #      .sh files. The installed layout MIRRORS the repo's own adapters/
 #      tree, so an adapter's own relative-path assumptions (e.g.
 #      hook.sh sourcing "../_lib/beacon-adapter.sh") keep working unchanged
@@ -110,7 +110,9 @@ echo "shared _lib -> $LIB_DEST"
 # --- 3. this tool's adapter files --------------------------------------------
 mkdir -p "$ADAPTER_DEST"
 copied_any_hook=0
-for f in "$TOOL_DIR"/hook.*; do
+# hook.* is the entry point per platform; *.py are the modules it loads,
+# e.g. adapters/claude/translate.py.
+for f in "$TOOL_DIR"/hook.* "$TOOL_DIR"/*.py; do
   [ -f "$f" ] || continue
   base="$(basename "$f")"
   case "$base" in

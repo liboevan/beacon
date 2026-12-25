@@ -233,7 +233,7 @@ bash /path/to/beacon/install/install-adapter.sh claude
 
 1. 校验 `adapters/claude/install.sh` 在这个仓库里存在(`<tool>` 缺失或未知会打印用法 + 当前仓库里可用的工具列表,非零退出)。
 2. 把共享的 `adapters/_lib/*` 拷贝/刷新进 `$BEACON_HOME/bin/adapters/_lib/`。
-3. 把 `adapters/claude/hook.*`(`hook.sh`、`hook.ps1`)拷贝进 `$BEACON_HOME/bin/adapters/claude/`。
+3. 把 `adapters/claude/hook.*`(`hook.sh`、`hook.py`、`hook.ps1`)和 `translate.py` 拷贝进 `$BEACON_HOME/bin/adapters/claude/`。
 4. 跑 `adapters/claude/install.sh`(带上 `$BEACON_INSTALLED_ADAPTER_DIR` 指向刚装好的目录)——把 hook 绑定重新指向安装路径,绑定全部 8 个事件:与手动粘贴/`--dev` 同样的合并/备份/幂等保证(不清空事件、不动其他 hook、备份 settings.json、对已有非 Beacon 绑定只警告不改动),外加一条:如果检测到**这个仓库自己**旧的 hook 绑定、pre-v2 的 `hook/beacon-hook.sh` 路径,或更早一次安装留下的绑定,会把它**替换**成新的安装路径绑定,而不是让两者同时存在、造成重复写入/重复 toast。
 
 如果这台主机还跑另一个 agent 工具,对那个工具再跑一次
@@ -797,9 +797,12 @@ beacon/
 │   │   ├── beacon-adapter.sh    bash 版共享库(win-profile 解析、sessions_dir/config_path 解析、调用共享引擎、发 toast)
 │   │   ├── beacon-adapter.ps1   PowerShell 版共享库(函数 Invoke-BeaconAdapterEvent)
 │   │   ├── beacon_adapter_engine.py   状态机引擎——sid 文件原子读-合并-写、working/waiting/bg_done/idle 状态机;只认归一化 envelope,不认识任何具体工具
+│   │   ├── beacon_host.py       Python 生产者共用的主机侧功能:日志、Windows profile 查找、sessions 目录、toast
 │   │   └── focus-pane.sh           在 zellij 里切到指定 pane,供挂件跳转调用
 │   ├── claude/                   Claude Code 的 adapter
-│   │   ├── hook.sh              WSL 端——把 Claude Code 的 8 个事件翻译成 envelope,唯一存放 Claude quirks(`<task-notification>` 忽略规则等)的地方
+│   │   ├── hook.sh              WSL 端——settings.json 绑定的文件;启动 hook.py
+│   │   ├── hook.py              每个事件一个进程:payload -> translate.py -> engine -> sid 文件(+ toast)
+│   │   ├── translate.py         把 Claude Code 的 8 个事件翻译成 envelope,唯一存放 Claude quirks(`<task-notification>` 忽略规则等)的地方
 │   │   ├── hook.ps1             原生 Windows 端——同样的 8 个事件,规则停留在较早版本(见 docs/event-schema.md)
 │   │   ├── install.sh           WSL 端 settings.json 绑定(生产模式由 install-adapter.sh 驱动;--dev 直接绑定仓库路径,不会自动运行)
 │   │   ├── uninstall.sh         反向操作

@@ -88,6 +88,9 @@ Code hook events:
 
 The table describes `hook.sh`. For `hook.ps1`, see "Hook variant parity" below.
 
+On WSL / Linux `hook.sh` starts `hook.py` (one process per event), which runs
+`adapters/claude/translate.py` and the shared engine.
+
 `session_id` is always the **main** session's id, even on `SubagentStart`/
 `SubagentStop` — that's how the hook keys its internal per-session
 bookkeeping (see [`lamp-semantics.en.md`](lamp-semantics.en.md)'s state

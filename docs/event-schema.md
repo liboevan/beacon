@@ -82,6 +82,9 @@ hook(WSL 用 `adapters/claude/hook.sh`,原生 Windows 用 `adapters/claude/hook.
 
 上表描述 `hook.sh`。`hook.ps1` 的差异见下文"两个 hook 变体的对等关系"。
 
+在 WSL / Linux 上,`hook.sh` 启动 `hook.py`(每个事件一个进程),由它运行
+`adapters/claude/translate.py` 和共享 engine。
+
 `session_id` 始终是**主**会话的 id,即便在 `SubagentStart`/`SubagentStop`
 事件里也是如此——hook 正是靠这个来给自己的内部每会话记录建立索引(详见
 [`lamp-semantics.md`](lamp-semantics.md)的状态机)。`SubagentStart`/

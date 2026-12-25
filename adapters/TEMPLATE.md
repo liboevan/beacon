@@ -26,7 +26,7 @@ identifiable in a multi-tool, multi-host setup:
 | Field | What YOUR adapter should put here |
 |-------|-------------------------------------|
 | `source` | Your tool's short name, e.g. `"reasonix"`. Set via `$BEACON_SOURCE`/`BEACON_SOURCE_NAME` -- see "Wiring it up" below. This is what lets the widget group/tag sessions by tool (`docs/architecture-v2.md` "协议"/"The protocol"). |
-| `host` | The machine this adapter is running on (hostname). Already handled for you if you reuse `_lib` the way `adapters/claude/hook.sh` does. |
+| `host` | The machine this adapter is running on (hostname). Already handled for you if you reuse `_lib` (the skeleton below does). |
 
 Everything else (`sid`, `who`, `task`, `state`, `ts`, `cwd`, `msg`) is
 tool-agnostic and produced by the shared engine from the envelope you hand
@@ -230,6 +230,8 @@ Note `beacon_lib_setup_transport`/the Windows-profile-resolution parts of
 ```
 adapters/<your-tool>/
 ├── hook.sh / hook.ps1     the adapter itself (whichever platform(s) you need)
+├── *.py                   optional: modules the hook loads; installed beside it (adapters/claude/ runs the
+│                          engine in-process this way -- `beacon_adapter_engine.process_event(envelope, ctx)`)
 ├── install.sh             binding logic for your tool's own config format
 ├── uninstall.sh           reverses install.sh
 └── README.md              your tool's event->op mapping + any quirks (mirrors adapters/claude/README.md)

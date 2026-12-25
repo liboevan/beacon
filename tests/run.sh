@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Beacon adapter regression test harness -- drives the REAL bash hook
+# Beacon adapter regression test harness -- drives the REAL hook
 # (adapters/claude/hook.sh) with synthetic Claude Code hook payloads and
 # asserts the resulting sid-file JSON. This is the regression test for the
 # adapter's own state machine (working/waiting/bg_done + reason + the
@@ -53,11 +53,14 @@ PASS=0
 FAIL=0
 FAILED_CASES=()
 
+# A throwaway Claude Code session registry (case 17), so the real ~/.claude is never read.
+REG="$SANDBOX_TMPDIR/cfg"; mkdir -p "$REG/sessions"
+
 # send <json-payload> -- pipes the payload to hook.sh's stdin, exactly like
 # Claude Code itself would invoke it. hook.sh's own never-raise contract
 # means this always exits 0 regardless of what happened internally.
 send() {
-  printf '%s' "$1" | bash "$HOOK_SH" >/dev/null 2>>"$SANDBOX_TMPDIR/hook-stderr.log"
+  printf '%s' "$1" | sh "$HOOK_SH" >/dev/null 2>>"$SANDBOX_TMPDIR/hook-stderr.log"
 }
 
 sid_file() {
@@ -293,7 +296,6 @@ run_case "17. names and injected prompts"
 send '{"hook_event_name":"UserPromptSubmit","session_id":"c8","prompt":"real task"}'
 send '{"hook_event_name":"UserPromptSubmit","session_id":"c8","prompt":"<agent-message from=\"a1\">x</agent-message>"}'
 check "17a. an agent's message is not the task" c8 task="real task"
-REG="$SANDBOX_TMPDIR/cfg"; mkdir -p "$REG/sessions"
 served_name() { CLAUDE_CONFIG_DIR="$REG" "$PY_BIN" -c "import sys;sys.path.insert(0,'$REPO_ROOT/serve');sys.dont_write_bytecode=True;import beacon_serve as b;print(b.current_name({'sid':'live','source':'claude','host':'$H','pid':$$}))"; }
 name_is() { local got; got="$(served_name)"; [ "$got" = "$2" ] && pass_case "$1" || fail_case "$1" "got '$got'"; }
 echo '{"sessionId":"live","name":"renamed","nameSource":"user"}' >"$REG/sessions/$$.json"
@@ -302,6 +304,20 @@ echo '{"sessionId":"live","name":"tmp-1f","nameSource":"derived"}' >"$REG/sessio
 name_is "17c. a placeholder name is not used" ""
 echo '{"sessionId":"other","name":"x","nameSource":"user"}' >"$REG/sessions/$$.json"
 name_is "17d. another session's name is not used" ""
+
+run_case "18. the engine's script interface (adapters written in bash)"
+(
+  source "$REPO_ROOT/adapters/_lib/beacon-adapter.sh"
+  beacon_lib_process_event '{"op":"turn_start","sid":"d1","cwd":"/tmp/p","label":"tool","raw_task":"from bash"}' \
+    "$SANDBOX_TMPDIR/claude-beacon" "$SANDBOX_SESSIONS_DIR" "" "$H" "other-tool" >/dev/null
+)
+check "18. envelope in, record out" d1 state=working who="tool #d1" task="from bash" source=other-tool
+
+run_case "19. a session id is a file name, nothing else"
+send '{"hook_event_name":"UserPromptSubmit","session_id":"../escaped","prompt":"x"}'
+check_absent "19a. no file outside the sessions directory" "$SANDBOX_SESSIONS_DIR/../escaped.json"
+send '{"hook_event_name":"UserPromptSubmit","session_id":".hidden","prompt":"x"}'
+check_absent "19b. no hidden file" "$(sid_file .hidden)"
 
 # ============================================================================
 # summary

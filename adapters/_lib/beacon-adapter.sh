@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Beacon shared adapter library (bash) -- the tool-agnostic core of the
-# producer stack. Meant to be `source`d by a tool adapter's hook.sh (e.g.
-# adapters/claude/hook.sh), never run directly.
+# producer stack, for an adapter written in bash. Meant to be `source`d by a
+# tool adapter's hook.sh, never run directly. (The Claude Code adapter is
+# written in Python and calls the engine in-process instead: see
+# adapters/claude/hook.py and adapters/_lib/beacon_host.py, the Python twin of
+# the helpers below.)
 #
 # Per the v2 wrap-up layout principle: the ONLY tool-aware component is the
 # adapter (adapters/<tool>/hook.sh); this file and its sibling
@@ -14,9 +17,8 @@
 #
 # Extracted (identical semantics, not identical literal code) from the
 # former single-file hook/beacon-hook.sh, which mixed Claude-specific event
-# handling and this shared plumbing in one script. See
-# adapters/claude/hook.sh for the Claude Code adapter that now calls this,
-# and adapters/TEMPLATE.md for how to write an adapter for a new tool.
+# handling and this shared plumbing in one script. See adapters/TEMPLATE.md
+# for how to write an adapter for a new tool.
 #
 # --- The normalized envelope (the contract between an adapter and this lib) -
 # A single-line JSON object built by the adapter and passed as the first

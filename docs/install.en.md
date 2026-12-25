@@ -261,7 +261,7 @@ What it does (full detail in the script's own comments):
 
 1. Validates `adapters/claude/install.sh` exists in this repo (a missing/unknown `<tool>` prints usage + the list of tools available in this repo, non-zero exit).
 2. Copies/refreshes the shared `adapters/_lib/*` into `$BEACON_HOME/bin/adapters/_lib/`.
-3. Copies `adapters/claude/hook.*` (`hook.sh`, `hook.ps1`) into `$BEACON_HOME/bin/adapters/claude/`.
+3. Copies `adapters/claude/hook.*` (`hook.sh`, `hook.py`, `hook.ps1`) and `translate.py` into `$BEACON_HOME/bin/adapters/claude/`.
 4. Runs `adapters/claude/install.sh` (with `$BEACON_INSTALLED_ADAPTER_DIR` set to the directory just installed) — retargets the hook binding to the installed path across all 8 events: same merge/backup/idempotent guarantees as the manual paste-in/`--dev` (never clobbers an event, never touches another hook, backs up settings.json, warns without touching an unrelated existing binding), plus one addition: if it detects an *existing* Beacon binding — this repo's own path, the pre-v2 `hook/beacon-hook.sh` path, or a previous install's path — it **replaces** it with the new installed-path binding instead of leaving both in place (which would double-write/double-toast).
 
 If this host also runs another agent tool, run `install-adapter.sh <tool>`
@@ -882,9 +882,12 @@ beacon/
 │   │   ├── beacon-adapter.sh    bash shared library (win-profile resolution, sessions_dir/config_path resolution, calling the shared engine, firing toasts)
 │   │   ├── beacon-adapter.ps1   PowerShell shared library (function Invoke-BeaconAdapterEvent)
 │   │   ├── beacon_adapter_engine.py   the state-machine engine -- sid-file atomic read-merge-write, the working/waiting/bg_done/idle state machine; only understands the normalized envelope, knows nothing about any specific tool
+│   │   ├── beacon_host.py       host plumbing for the Python producers: logs, Windows profile lookup, sessions dir, toast
 │   │   └── focus-pane.sh           focuses a given zellij pane, called by the widget to jump
 │   ├── claude/                   the Claude Code adapter
-│   │   ├── hook.sh              WSL side -- translates Claude Code's 8 events into the envelope, the ONLY place Claude-specific quirks live (the `<task-notification>` ignore rule, etc.)
+│   │   ├── hook.sh              WSL side -- the file settings.json binds; starts hook.py
+│   │   ├── hook.py              one process per event: payload -> translate.py -> the engine -> sid file (+ toast)
+│   │   ├── translate.py         Claude Code's 8 events -> the envelope, the ONLY place Claude-specific quirks live (the `<task-notification>` ignore rule, etc.)
 │   │   ├── hook.ps1             native-Windows side -- same 8 events, earlier rules (see docs/event-schema.md)
 │   │   ├── install.sh           WSL-side settings.json binding (production mode driven by install-adapter.sh; --dev binds straight to the repo path, NOT auto-run)
 │   │   ├── uninstall.sh         reverses it
