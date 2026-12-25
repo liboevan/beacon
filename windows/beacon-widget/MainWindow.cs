@@ -730,6 +730,26 @@ public sealed class MainWindow : Window
         }
         RefreshScaleChecks();
 
+        // Width of the session panel. A hand-edited width matches no preset
+        // and is listed as one more, checked entry.
+        var widthMenu = new MenuItem { Header = Loc.T("Panel width") };
+        foreach (var w in QueueWidthPresets.Append(_cfg.QueueWidth).Distinct().OrderBy(w => w))
+        {
+            var label = w.ToString("0.##", CultureInfo.InvariantCulture)
+                + (w == BeaconConfig.DefaultQueueWidth ? " " + Loc.T("(default)") : "");
+            var item = new MenuItem { Header = label, IsCheckable = true, IsChecked = w == _cfg.QueueWidth };
+            item.Click += (_, _) =>
+            {
+                _cfg.QueueWidth = w;
+                BeaconConfig.SaveQueueWidth(w);
+                foreach (MenuItem other in widthMenu.Items) other.IsChecked = ReferenceEquals(other, item);
+                // Queued, so the closing menu cannot dismiss the panel: it opens
+                // to show the new width.
+                Dispatcher.BeginInvoke(() => OpenQueue(IsVisible ? null : TrayIcon.CursorInDips(this), guide: false), DispatcherPriority.ApplicationIdle);
+            };
+            widthMenu.Items.Add(item);
+        }
+
         // "Sources" submenu (v2 Phase 2 -- see docs/architecture-v2.md
         // "挂件:多源消费者"): built here once, then rebuilt in place (same
         // MenuItem instance, Items cleared/repopulated) whenever the source
@@ -770,6 +790,7 @@ public sealed class MainWindow : Window
         menu.Items.Add(modeMenu);
         menu.Items.Add(trayStyleMenu);
         menu.Items.Add(_scaleMenu);
+        menu.Items.Add(widthMenu);
         menu.Items.Add(_sourcesMenu);
         menu.Items.Add(languageMenu);
         menu.Items.Add(openConfigItem);
@@ -855,6 +876,7 @@ public sealed class MainWindow : Window
     // internal (not private) so Program.cs's --selftest-scale can assert this
     // exact list, same precedent as ResetSharedMenuPlacement.
     internal static readonly double[] ScalePresets = { 1.0, 2.0, 5.0, 10.0 };
+    private static readonly double[] QueueWidthPresets = { 300, 340, 380, BeaconConfig.DefaultQueueWidth };
 
     // Preset-match tolerance: a scale coming from config.json is a
     // JSON-parsed double, so an exact == against a literal preset is fragile
@@ -1222,6 +1244,7 @@ public sealed class MainWindow : Window
                 _ = PaneJumper.JumpAsync(rec); // never throws
                 _queue?.Dismiss();
             });
+            _queue.Width = _cfg.QueueWidth;
             RefreshQueue();
             _queue.SetGuide(guide, _cfg);
             var wa = SystemParameters.WorkArea;

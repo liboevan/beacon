@@ -84,6 +84,10 @@ public sealed class BeaconConfig
     // this key, same "floating-only" precedent as working_effect.
     public double Scale = 1.0;
 
+    // Width of the session panel (the attention queue) in DIPs, config key
+    // "queue_width". Set from the settings menu's Panel width submenu.
+    public double QueueWidth = DefaultQueueWidth;
+
     public BeaconColors Colors = new();
 
     // ---- v2 polish lamp effects (see docs/lamp-semantics.md and
@@ -245,6 +249,10 @@ public sealed class BeaconConfig
     // can ever produce.
     internal const double MinScale = 1.0;
     internal const double MaxScale = 10.0;
+    internal const double DefaultQueueWidth = 440;
+
+    internal static double NormalizeQueueWidth(double width) =>
+        double.IsFinite(width) ? Math.Clamp(width, 260, 800) : DefaultQueueWidth;
 
     // Normalizes a raw "scale" value to something the renderer can always
     // use: NaN/Infinity fall back to 1.0 (the default -- a nonsense value
@@ -372,6 +380,10 @@ public sealed class BeaconConfig
   // exactly one checkmark). Scales the floating widget only -- the tray icon(s) are sized by
   // Windows and are unaffected.
   ""scale"": 1.0,
+
+  // Width of the session panel that opens on a click, 260 to 800. The
+  // settings menu's Panel width submenu offers 300, 340, 380 and 440.
+  ""queue_width"": 440,
 
   // First-run dock corner for the floating widget: top-right | top-left |
   // bottom-right | bottom-left. Only used until the widget is dragged for
@@ -570,6 +582,7 @@ public sealed class BeaconConfig
                 cfg.BackgroundOpacity = v.GetBoolean() ? 0.0 : 1.0;
             if (root.TryGetProperty("background_opacity", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dbo)) cfg.BackgroundOpacity = dbo;
             if (root.TryGetProperty("scale", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dsc)) cfg.Scale = dsc;
+            if (root.TryGetProperty("queue_width", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dqw)) cfg.QueueWidth = dqw;
             if (root.TryGetProperty("border_thickness", out v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dbt)) cfg.BorderThickness = dbt;
             if (root.TryGetProperty("border_color", out v) && v.ValueKind == JsonValueKind.String) cfg.BorderColor = v.GetString() ?? cfg.BorderColor;
             if (root.TryGetProperty("off_style", out v) && v.ValueKind == JsonValueKind.String) cfg.OffStyle = v.GetString() ?? cfg.OffStyle;
@@ -654,6 +667,7 @@ public sealed class BeaconConfig
         // from the file and a value coming from a menu click can never
         // normalize differently.
         cfg.Scale = NormalizeScale(cfg.Scale);
+        cfg.QueueWidth = NormalizeQueueWidth(cfg.QueueWidth);
 
         // border_thickness: 0 is a valid "no border" -- only guard negative/
         // NaN/Infinity, falling back to the 2.0 default rather than clamping
@@ -764,6 +778,10 @@ public sealed class BeaconConfig
     // widget writes itself rather than only reading.
     public static void SaveScale(double scale) =>
         MutateConfigFile(obj => obj["scale"] = scale);
+
+    // Same contract as SaveMode, for the Panel width submenu.
+    public static void SaveQueueWidth(double width) =>
+        MutateConfigFile(obj => obj["queue_width"] = width);
 
     // Persists one "sources" entry's "enabled" flag back to config.json
     // (v2 Phase 2 -- see docs/architecture-v2.md), same

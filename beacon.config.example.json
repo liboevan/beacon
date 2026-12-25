@@ -99,6 +99,10 @@
   // Windows and are unaffected.
   "scale": 1.0,
 
+  // Width of the session panel that opens on a click, 260 to 800. The
+  // settings menu's Panel width submenu offers 300, 340, 380 and 440.
+  "queue_width": 440,
+
   // First-run dock corner for the floating widget: top-right | top-left |
   // bottom-right | bottom-left. Only used until the widget is dragged for
   // the first time -- after that, window_x/window_y (bottom of this file)

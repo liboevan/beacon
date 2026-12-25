@@ -32,6 +32,7 @@ public static class Loc
         ["Combined"] = "合并为一个图标",
         ["Separate"] = "每盏灯一个图标",
         ["Size"] = "大小",
+        ["Panel width"] = "面板宽度",
         ["(default)"] = "（默认）",
         ["(custom)"] = "（自定义）",
         ["Sources"] = "数据源",

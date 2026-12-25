@@ -90,7 +90,7 @@ public sealed class QueueWindow : Window
         ShowInTaskbar = false;
         Topmost = true;
         ResizeMode = ResizeMode.NoResize;
-        Width = 440;
+        Width = BeaconConfig.DefaultQueueWidth; // the owner sets the configured width on open
         _guideToggle = Text("", DimBrush, 12, new Thickness(10, 7, 10, 5));
         var toggle = new Border { CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = _guideToggle };
         toggle.MouseEnter += (_, _) => toggle.Background = HoverBrush;
